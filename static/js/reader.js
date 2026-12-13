@@ -1832,13 +1832,13 @@ function initStudioPanels() {
         provider_id: $('ast_ct_provider') ? $('ast_ct_provider').value : undefined
       });
       if (readerData !== book) return;
-      if (Array.isArray(res?.variants) && res.variants.length) {
+      const variants = normalizeVariantCards(res?.variants);
+      if (variants.length) {
         if (variantsCards) {
           variantsCards.innerHTML = '';
-          res.variants.forEach((v, vIdx) => {
-            if (!v || typeof v !== 'object') return;
-            const label = v.title || v.label || '剧情分支';
-            const sample = [v.synopsis, v.preview || v.content || v.sample].filter(Boolean).join('\n');
+          variants.forEach((v, vIdx) => {
+            const label = v.title;
+            const sample = [v.synopsis, v.preview].filter(Boolean).join('\n');
             const card = document.createElement('div');
             card.className = 'variant-card';
             card.innerHTML = `

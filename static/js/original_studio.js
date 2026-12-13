@@ -229,6 +229,15 @@
     }
   }
 
+  function syncStageBeats(reset = false) {
+    if (reset) state.beatsByStage = {};
+    const cached = state.beatsByStage[state.currentStageIndex];
+    state.lastBeats = Array.isArray(cached) ? cached : [];
+    state.beatRequest = null;
+    renderStationBeats(state.lastBeats);
+    if (window.closeBeatDrawer) window.closeBeatDrawer();
+  }
+
   window.selectStage = function(stageIdx) {
     const idx = parseInt(stageIdx, 10) || 1;
     const changed = idx !== state.currentStageIndex;
@@ -267,6 +276,7 @@
       }
     });
     syncStageSelector();
+    syncStageBeats();
     refreshOverview();
     saveOgDraft();
   };
@@ -364,6 +374,7 @@
     }
     if (derivedTitle && !state.lockedFields.has('title')) {
       setElVal('val_title', derivedTitle);
+      if (state.novelId !== derivedTitle) syncStageBeats(true);
       state.novelId = derivedTitle;
     }
     if (cardDesc && !state.lockedFields.has('logline')) {
@@ -1087,6 +1098,7 @@
       setTimeout(() => {
         if (state.chainedCancelled) return;
         window.closeChainedModal();
+        syncStageBeats(true);
         fillFormWithSpec(deducedSpec);
         state.novelId = deducedSpec.meta.title;
         window.api('/api/novel/original/spec', 'PUT', { novel_id: state.novelId, spec: deducedSpec });
@@ -1119,6 +1131,7 @@
       const rawClues = cluesInp ? cluesInp.value.trim() : '';
       const clues = rawClues ? rawClues.split(/[、,，]+/).map(s => s.trim()).filter(Boolean) : [];
       items.push({
+        is_generated: !!titleInp?.disabled,
         chapter_offset: idx + 1,
         title: (titleInp ? titleInp.value.trim() : '') || `第${idx + 1}章`,
         beat_type: typeSel ? typeSel.value : 'setup',
@@ -1132,6 +1145,7 @@
   window.openBeatDrawer = async function(stageIndex, forceRegen) {
     const stIdx = parseInt(stageIndex || state.currentStageIndex || '1', 10) || 1;
     state.drawerStageIndex = stIdx;
+    const request = state.beatRequest = {};
     const drawer = getEl('beat_drawer');
     const mask = getEl('beat_drawer_mask');
     if (drawer) drawer.style.display = 'flex';
@@ -1149,19 +1163,22 @@
 
     try {
       const novelId = await ensureSpecSynced();
+      if (request !== state.beatRequest) return;
       const res = await window.api('/api/novel/original/stage/beats', 'POST', {
         novel_id: novelId,
         stage_index: stIdx,
         action: 'generate',
         provider_id: currentProviderId(),
       });
-      const beats = (res.data && res.data.beats) ? res.data.beats : [];
+      if (request !== state.beatRequest) return;
+      const beats = Array.isArray(res.data?.beats) ? res.data.beats : [];
       state.beatsByStage[stIdx] = beats;
       state.lastBeats = beats;
       renderBeatList(beats);
-      renderStationBeats(beats);
+      if (state.currentStageIndex === stIdx) renderStationBeats(beats);
       saveOgDraft();
     } catch (err) {
+      if (request !== state.beatRequest) return;
       if (listEl) listEl.innerHTML = `<div class="og-empty" style="color:var(--og-seal)">节拍表加载失败：${esc(err.message)}。可点击下方「重新推演节拍」重试，或点「+ 新增一章」手动编写。</div>`;
     }
   };
@@ -1175,21 +1192,24 @@
 
   window.confirmBeatDrawer = async function() {
     const stIdx = parseInt(state.drawerStageIndex || state.currentStageIndex || '1', 10) || 1;
+    const request = state.beatRequest = {};
     const edited = collectBeatsFromDrawer();
     if (edited.length) {
       state.beatsByStage[stIdx] = edited;
       state.lastBeats = edited;
       saveOgDraft();
     }
-    if (state.lastBeats && state.lastBeats.length) {
+    if (edited.length) {
       try {
         const novelId = await ensureSpecSynced();
+        if (request !== state.beatRequest) return;
         const result = await window.api('/api/novel/original/stage/beats', 'POST', {
           novel_id: novelId,
           stage_index: stIdx,
           action: 'save',
-          beats: state.lastBeats,
+          beats: edited,
         });
+        if (request !== state.beatRequest) return;
         const saved = result.data?.beats || state.lastBeats;
         state.beatsByStage[stIdx] = saved;
         state.lastBeats = saved;
@@ -1198,6 +1218,7 @@
         const kept = saved.filter(b => b.is_generated).length;
         window.toast?.(`已保存第 ${stIdx} 卷节拍表` + (kept ? `，保留已生成的 ${kept} 章` : ''));
       } catch (err) {
+        if (request !== state.beatRequest) return;
         if (window.toast) window.toast(`保存节拍失败: ${err.message}`);
       }
     }
@@ -1206,24 +1227,28 @@
 
   window.regenerateStageBeats = async function(stageIndex) {
     const stIdx = parseInt(stageIndex || state.currentStageIndex || '1', 10) || 1;
+    const request = state.beatRequest = {};
     if (window.toast) window.toast(`正在重新规划第 ${stIdx} 卷节拍表…`);
     try {
       const novelId = await ensureSpecSynced();
+      if (request !== state.beatRequest) return;
       const res = await window.api('/api/novel/original/stage/beats', 'POST', {
         novel_id: novelId,
         stage_index: stIdx,
         action: 'generate',
         provider_id: currentProviderId(),
       });
-      const beats = (res.data && res.data.beats) ? res.data.beats : [];
+      if (request !== state.beatRequest) return;
+      const beats = Array.isArray(res.data?.beats) ? res.data.beats : [];
       state.beatsByStage[stIdx] = beats;
       state.lastBeats = beats;
-      renderStationBeats(beats);
+      if (state.currentStageIndex === stIdx) renderStationBeats(beats);
       const drawer = getEl('beat_drawer');
       if (drawer && drawer.style.display !== 'none') renderBeatList(beats);
       saveOgDraft();
       if (window.toast) window.toast(`已生成第 ${stIdx} 卷 ${beats.length} 章最新节拍表`);
     } catch (err) {
+      if (request !== state.beatRequest) return;
       if (window.toast) window.toast(`节拍推演失败: ${err.message}`);
     }
   };
@@ -1263,7 +1288,7 @@
 
   function renderStationBeats(beats) {
     const ol = getEl('beats_list');
-    if (!ol || !beats || !beats.length) return;
+    if (!ol) return;
     setElText('st4_beats_count', `共 ${beats.length} 章`);
     ol.innerHTML = beats.map((b, idx) => {
       const kind = b.beat_type === 'climax' ? 'climax' : (b.beat_type === 'transition' ? 'hook' : '');
@@ -1897,7 +1922,15 @@
           break;
         }
         const v = el.closest('.og-vol');
-        if (v) { v.remove(); syncStageSelector(); refreshOverview(); saveOgDraft(); if (window.toast) window.toast('已移除分卷'); }
+        if (v) {
+          delete state.beatsByStage[v.dataset.stage];
+          v.remove();
+          syncStageSelector();
+          syncStageBeats();
+          refreshOverview();
+          saveOgDraft();
+          window.toast?.('已移除分卷');
+        }
         break;
       }
       case 'rewrite-vol': window.rewriteStageAnchors(parseInt(el.dataset.stage || '1', 10)); break;
@@ -1927,6 +1960,7 @@
     if (!e.target.closest || !e.target.closest('#view-original')) return;
     if (e.target.id === 'st4_stage_sel') return;
     if (e.target.id === 'val_title') {
+      if (state.novelId !== e.target.value.trim()) syncStageBeats(true);
       state.novelId = e.target.value.trim();
     } else if (e.target.id === 'c1_name_badge') {
       const txt = e.target.textContent.trim();
@@ -1981,6 +2015,7 @@
     if (!draft || typeof draft !== 'object' || !draft.spec) return;
     state.isRestoring = true;
     state.currentDraftId = draft.draft_id || draft.draftId || null;
+    syncStageBeats(true);
     fillFormWithSpec(draft.spec);
     state.novelId = safeVal('val_title').trim() || (draft.spec.meta && draft.spec.meta.title) || draft.novelId || '';
     window.selectStage(draft.current_stage_index || draft.currentStageIndex || 1);
@@ -2115,6 +2150,7 @@
     state.isRestoring = true;
     state.currentDraftId = null;
     state.novelId = '';
+    syncStageBeats(true);
     fillFormWithSpec(buildBlankSpec());
     window.selectStage(1);
     window.goToStep(1);

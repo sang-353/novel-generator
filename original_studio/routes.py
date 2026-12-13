@@ -7,7 +7,7 @@ from typing import Any, Dict
 
 from flask import Blueprint, Response, jsonify, request
 
-from app import _guard_private_novel, get_provider, sanitize_filename, safe_novel_path, read_meta_only, _request_token, privacy_token_valid
+from app import _request_int, _guard_private_novel, get_provider, sanitize_filename, safe_novel_path, read_meta_only, _request_token, privacy_token_valid
 from original_studio.engine import (
     ACTIVE_RUNNERS,
     apply_checkpoint_writeback,
@@ -183,7 +183,7 @@ def api_refine_field():
 def api_stage_beats():
     data = request.get_json(force=True) or {}
     novel_id = (data.get("novel_id") or "").strip()
-    stage_index = int(data.get("stage_index") or 1)
+    stage_index = _request_int(data, "stage_index", 1)
     action = (data.get("action") or "generate").strip()
 
     if not novel_id:
@@ -221,7 +221,7 @@ def api_stage_beats():
 def api_stage_start():
     data = request.get_json(force=True) or {}
     novel_id = (data.get("novel_id") or "").strip()
-    stage_index = int(data.get("stage_index") or 1)
+    stage_index = _request_int(data, "stage_index", 1)
     provider_id = data.get("provider_id")
 
     if not novel_id:
@@ -340,7 +340,7 @@ def api_stage_stream(job_id: str):
 def api_stage_checkpoint():
     data = request.get_json(force=True) or {}
     novel_id = (data.get("novel_id") or "").strip()
-    stage_index = int(data.get("stage_index") or 1)
+    stage_index = _request_int(data, "stage_index", 1)
     action = (data.get("action") or "evaluate").strip()
 
     if not novel_id:

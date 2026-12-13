@@ -1002,3 +1002,156 @@ def test_pasted_variant_uses_source_and_chosen_instruction(page, live_server):
     assert not variants.get("novel_name")
     assert "sample" in generation["new_instruction"]
     assert generation["extra"] == "direction"
+
+
+def test_profile_is_invalidated_when_source_changes(page, live_server):
+    page.goto(live_server + "/#continuation")
+    page.evaluate("""() => localStorage.setItem('novel_profile_Probe', JSON.stringify({tone:'v1'}))""")
+    page.fill("#ct_source_title", "Probe")
+    assert page.evaluate("styleProfile.tone") == "v1"
+    page.fill("#ct_source_text", "revision")
+    assert page.evaluate("styleProfile") is None
+    assert not page.locator("#ct_style_card").is_visible()
+    page.fill("#ct_source_title", "Other")
+    page.fill("#ct_source_title", "Probe")
+    assert page.evaluate("styleProfile") is None
+    page.fill("#ct_source_text", "z" * 2001)
+    assert page.locator("#btn_continue").is_disabled()
+
+
+def test_late_analysis_does_not_attach_to_new_source(page, live_server):
+    page.goto(live_server + "/#continuation")
+    page.fill("#ct_source_title", "Before")
+    page.fill("#ct_source_text", "old")
+    page.evaluate("""() => {
+      const orig = window.api;
+      window.api = (path, ...args) => {
+        if (path === '/api/analyze') return Promise.resolve({job_id:'late'});
+        if (path === '/api/jobs/late') return new Promise(resolve => { window.finishOld = resolve; });
+        return orig(path, ...args);
+      };
+    }""")
+    page.click("#btn_analyze")
+    page.wait_for_function("typeof window.finishOld === 'function'")
+    page.fill("#ct_source_title", "After")
+    page.evaluate("finishOld({status:'done',result:{tone:'old'}})")
+    assert page.evaluate("styleProfile") is None
+    assert page.evaluate("localStorage.getItem('novel_profile_After')") is None
+
+
+def test_existing_continuation_counts(page, live_server):
+    page.goto(live_server + "/#original")
+    values = page.evaluate("""async () => {
+      const orig = window.api;
+      window.api = (path, ...args) => path === '/api/novels' ?
+        Promise.resolve([{name:'A',chapters:8},{name:'B',chapters_count:3},
+                         {name:'C',chapters:0,chapters_count:9}]) : orig(path,...args);
+      await loadExistingNovelsIntoContinuation();
+      return Array.from(document.querySelector('#ct_existing_sel').options).slice(1).map(o=>o.text);
+    }""")
+    assert [s.split('(')[1].split('章')[0] for s in values] == ['8', '3', '0']
+
+
+def test_polling_rejects_overlap_and_late_jobs(page, live_server):
+    page.goto(live_server + "/#original")
+    result = page.evaluate("""async () => {
+      const ticks = [], replies = [], streams = [];
+      window.setInterval = fn => ticks.push(fn);
+      window.EventSource = class {
+        constructor() { streams.push(this); }
+        close() { this.closed = true; }
+      };
+      const orig = window.api;
+      window.api = (path,...args) => path.startsWith('/api/jobs/') ?
+        new Promise(resolve => replies.push(resolve)) : orig(path,...args);
+      startPolling('ct', 'first', 'ct_progress_card', 'a');
+      const old = ticks[0]();
+      ticks[0]();
+      const count = replies.length;
+      startPolling('ct', 'next', 'ct_progress_card', 'b');
+      const active = activePollingTimers.ct;
+      streams[0].onerror();
+      replies[0]({status:'done', step:'old'});
+      await old;
+      return [count, activePollingTimers.ct === active, !streams[1].closed,
+              document.querySelector('#ct_progress_text').textContent];
+    }""")
+    assert result == [1, True, True, "准备中…"]
+
+
+def test_round_late_completion_does_not_close_new_card(page, live_server):
+    page.goto(live_server + "/#original")
+    result = page.evaluate("""async () => {
+      const ticks = [], replies = [];
+      window.setInterval = fn => ticks.push(fn);
+      window.EventSource = class {close(){}};
+      const orig = window.api;
+      window.api = (path,...args) => {
+        if (path === '/api/generate') return Promise.resolve({job_id:roundNovelName});
+        if (path.startsWith('/api/jobs/')) return new Promise(r => replies.push(r));
+        return orig(path,...args);
+      };
+      roundNovelName = 'A'; roundMode = 'continuation';
+      await startRoundJob();
+      const old = ticks[0]();
+      cleanupRoundModalState();
+      roundNovelName = 'B'; roundMode = 'continuation';
+      await startRoundJob();
+      const active = roundTimer;
+      replies[0]({status:'done',step:'old'});
+      await old;
+      return [roundTimer === active, roundJobId, !!roundEs];
+    }""")
+    assert result == [True, 'B', True]
+
+
+def test_variants_are_plain_text_and_skip_unusable_rows(page, live_server):
+    page.goto(live_server + "/#original")
+    page.evaluate("""async () => {
+      const orig = window.api;
+      window.api = (path,...args) => path.endsWith('generate-variants') ?
+        Promise.resolve({variants:[{id:'<i>probe</i>', title:'<b>text</b>',preview:'preview'},
+          {label:'fallback', sample:'alt'},{title:{}},null]}) : orig(path,...args);
+      await runVariantsFlow({source_text:'input'});
+      roundNovelName = 'Probe';
+      await runRoundVariantsFlow();
+    }""")
+    for selector in ("#ct_variants_cards", "#rm_variants_cards"):
+        cards = page.locator(selector)
+        assert cards.locator(".variant-card").count() == 2
+        assert cards.locator("i,b").count() == 0
+        assert "<b>text</b>" in cards.text_content()
+        assert "fallback" in cards.text_content() and "alt" in cards.text_content()
+        assert "undefined" not in cards.text_content()
+
+
+def test_gbk_preview_matches_import(page, live_server):
+    page.goto(live_server + "/#library")
+    page.click("#lib_import_btn")
+    page.set_input_files("#im_file_inp", {"name": "GbkProbe.txt", "mimeType": "text/plain",
+        "buffer": "第一章 编码\n正文校验\n第二章 结束\nend".encode("gbk")})
+    page.wait_for_selector("#im_preview_box")
+    assert "第一章 编码" in page.locator("#im_preview_box").text_content()
+    with page.expect_response("**/api/novels/import-txt") as imported:
+        page.click("#im_confirm_btn")
+    assert imported.value.ok
+    result = page.request.get(live_server + "/api/novels/GbkProbe").json()
+    assert result["chapters"][0]["title"] == "第一章 编码"
+    assert result["chapters"][0]["content"] == "正文校验"
+
+
+def test_import_input_during_submit_keeps_button_disabled(page, live_server):
+    page.goto(live_server + "/#library")
+    page.click("#lib_import_btn")
+    page.fill("#im_text_inp", "input")
+    page.evaluate("""() => {
+      const orig = window.api;
+      window.api = (path, ...args) => path.endsWith('/import-txt') ?
+        new Promise(resolve => {window.finishImport = resolve;}) : orig(path, ...args);
+    }""")
+    page.click("#im_confirm_btn")
+    page.wait_for_function("typeof finishImport === 'function'")
+    page.fill("#im_text_inp", "edited")
+    assert page.locator("#im_confirm_btn").is_disabled()
+    page.evaluate("finishImport({ok:false, error:'retry'})")
+    assert page.locator("#im_confirm_btn").is_enabled()

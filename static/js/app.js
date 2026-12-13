@@ -45,7 +45,7 @@ on('btn_manage_ct', () => { location.hash = 'settings'; });
 function restoreProfileFromStorage() {
   const titleEl = $('ct_source_title');
   const srcTitle = titleEl ? titleEl.value.trim() : '';
-  if (!srcTitle) return;
+  if (!srcTitle || $('ct_source_text')?.value.trim()) return;
   try {
     const saved = localStorage.getItem('novel_profile_' + srcTitle);
     if (!saved) return;
@@ -53,6 +53,7 @@ function restoreProfileFromStorage() {
     if (p && typeof p === 'object') {
       styleProfile = p;
       renderStyleProfile(p);
+      renderCtBibleEditor(profileToBible(p));
       $('ct_style_box').textContent = JSON.stringify(p, null, 2);
       $('ct_style_card').style.display = 'block';
       $('btn_continue').disabled = false;

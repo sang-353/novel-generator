@@ -602,12 +602,14 @@ function initImportTxtModal() {
   const genreInp = $('im_genre_inp');
   const textInp = $('im_text_inp');
   const previewBox = $('im_preview_box');
+  let submitting = false;
 
   if (!modal) return;
 
   function openImportModal() {
     openModal('import_modal', { mask: false, esc: true });
     if (fileInp) fileInp.value = '';
+    if (confirmBtn) confirmBtn.disabled = submitting;
     if (textInp) textInp.value = '';
     if (titleInp) titleInp.value = '';
     if (previewBox) {
@@ -627,22 +629,46 @@ function initImportTxtModal() {
   if (fileInp) {
     fileInp.onchange = () => {
       const file = fileInp.files && fileInp.files[0];
-      if (!file) return;
+      if (!file) {
+        if (confirmBtn) confirmBtn.disabled = submitting;
+        updateImportPreview(textInp?.value || '');
+        return;
+      }
+      if (confirmBtn) confirmBtn.disabled = true;
+      updateImportPreview('');
       if (titleInp && !titleInp.value.trim()) {
         const baseName = file.name.replace(/\.[^/.]+$/, '');
         titleInp.value = baseName;
       }
       const reader = new FileReader();
-      reader.onload = (e) => {
-        const text = e.target.result;
-        updateImportPreview(text);
+      const fail = () => {
+        if (fileInp.files?.[0] !== file) return;
+        fileInp.value = '';
+        if (confirmBtn) confirmBtn.disabled = submitting;
+        updateImportPreview(textInp?.value || '');
+        toast('无法读取文件，请检查文件或转为 UTF-8 后重试');
       };
-      reader.readAsText(file);
+      reader.onerror = fail;
+      reader.onload = () => {
+        if (fileInp.files?.[0] !== file) return;
+        let text;
+        try {
+          text = new TextDecoder('utf-8', { fatal: true }).decode(reader.result);
+        } catch {
+          try { text = new TextDecoder('gb18030', { fatal: true }).decode(reader.result); }
+          catch { fail(); return; }
+        }
+        updateImportPreview(text);
+        if (confirmBtn) confirmBtn.disabled = submitting;
+      };
+      reader.readAsArrayBuffer(file);
     };
   }
 
   if (textInp) {
     textInp.oninput = () => {
+      if (fileInp?.files?.length) fileInp.value = '';
+      if (confirmBtn) confirmBtn.disabled = submitting;
       updateImportPreview(textInp.value);
     };
   }
@@ -673,6 +699,9 @@ function initImportTxtModal() {
         return;
       }
 
+      if (submitting) return;
+      submitting = true;
+      if (fileInp) fileInp.disabled = true;
       confirmBtn.disabled = true;
       confirmBtn.textContent = '正在智能分章导入…';
 
@@ -710,6 +739,8 @@ function initImportTxtModal() {
       } catch (e) {
         toast('导入请求失败：' + e.message);
       } finally {
+        submitting = false;
+        if (fileInp) fileInp.disabled = false;
         confirmBtn.disabled = false;
         confirmBtn.textContent = '开始智能分章导入';
       }

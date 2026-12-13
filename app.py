@@ -875,6 +875,42 @@ def max_chapter_number(chapters, original_count=0):
 # ---------------------------------------------------------------------------
 JOBS = {}
 JOBS_LOCK = threading.Lock()
+_JOB_FINISHED = {}
+_JOB_HISTORY_LIMIT = 128
+_JOB_HISTORY_TTL = 3600
+
+
+def _prune_jobs():
+    """调用方持有 JOBS_LOCK。按结束时间清理，不按创建顺序淘汰长任务。"""
+    cutoff = time.monotonic() - _JOB_HISTORY_TTL
+    while _JOB_FINISHED:
+        key = next(iter(_JOB_FINISHED))
+        if len(_JOB_FINISHED) <= _JOB_HISTORY_LIMIT and _JOB_FINISHED[key] > cutoff:
+            break
+        _JOB_FINISHED.pop(key)
+        if JOBS.get(key, {}).get("status") in ("done", "cancelled", "error"):
+            JOBS.pop(key, None)
+
+
+class InvalidRequestNumber(ValueError):
+    pass
+
+
+@app.errorhandler(InvalidRequestNumber)
+def _bad_number(exc):
+    return jsonify({"code": 400, "error": str(exc)}), 400
+
+
+def _request_int(data, key, default=None, minimum=1):
+    value = data.get(key, default)
+    if isinstance(value, str) and value.strip().isdecimal():
+        try:
+            value = int(value)
+        except ValueError:
+            raise InvalidRequestNumber(f"{key} 数值过长") from None
+    if type(value) is not int or value < minimum:
+        raise InvalidRequestNumber(f"{key} 必须是大于等于 {minimum} 的整数")
+    return value
 
 
 def new_job(mode, total, novel_name=None):
@@ -896,6 +932,7 @@ def new_job(mode, total, novel_name=None):
         "streaming_text": "",
     }
     with JOBS_LOCK:
+        _prune_jobs()
         JOBS[job["id"]] = job
     return job
 
@@ -903,6 +940,9 @@ def new_job(mode, total, novel_name=None):
 def update_job(job, **kw):
     with JOBS_LOCK:
         job.update(kw)
+        if kw.get("status") in ("done", "cancelled", "error") and JOBS.get(job.get("id")) is job:
+            _JOB_FINISHED.setdefault(job["id"], time.monotonic())
+            _prune_jobs()
 
 
 # ---------------------------------------------------------------------------
@@ -2147,6 +2187,22 @@ def run_original_job(job, data):
         release_book(path.stem, job["id"])
 
 
+def _launch_job(job, data, target_book=None):
+    if target_book and not acquire_book(target_book, holder=job["id"]):
+        with JOBS_LOCK:
+            JOBS.pop(job["id"], None)
+        return jsonify({"error": f"小说《{target_book}》正在生成中，请勿重复提交", "busy": True}), 409
+    try:
+        threading.Thread(target=run_job_safe, args=(job, data, target_book), daemon=True).start()
+    except Exception:
+        if target_book:
+            release_book(target_book, job["id"])
+        with JOBS_LOCK:
+            JOBS.pop(job["id"], None)
+        return jsonify({"error": "任务启动失败，请稍后重试"}), 503
+    return jsonify({"job_id": job["id"]})
+
+
 def run_job_safe(job, data, target_book=None):
     try:
         mode = data.get("mode")
@@ -2363,10 +2419,20 @@ def api_test():
         return jsonify({"ok": False, "error": str(e)})
 
 
+def _recent_files(directory, pattern):
+    entries = []
+    for path in directory.glob(pattern):
+        try:
+            entries.append((path.stat().st_mtime, path))
+        except OSError:
+            continue  # 枚举和排序之间文件已被移走
+    return [path for _, path in sorted(entries, key=lambda item: item[0], reverse=True)]
+
+
 @app.get("/api/novels")
 def api_list_novels():
     items = []
-    for p in sorted(NOVELS_DIR.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True):
+    for p in _recent_files(NOVELS_DIR, "*.md"):
         try:
             meta, chapters, words = parse_novel(p)
         except Exception:
@@ -2416,7 +2482,7 @@ def api_list_private_novels():
     if not can_access_private(_request_token()):
         return jsonify({"error": "隐私书架已锁定，请先输入隐私密码", "locked": True}), 403
     items = []
-    for p in sorted(NOVELS_DIR.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True):
+    for p in _recent_files(NOVELS_DIR, "*.md"):
         try:
             meta, chapters, words = parse_novel(p)
         except Exception:
@@ -2943,10 +3009,17 @@ def api_import_txt():
     if "file" in request.files:
         f = request.files["file"]
         title = Path(f.filename).stem
-        raw_text = f.read().decode("utf-8", errors="replace")
+        raw = f.read()
+        try:
+            raw_text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            try:
+                raw_text = raw.decode("gb18030")
+            except UnicodeDecodeError:
+                return jsonify({"error": "无法识别文本编码，请转为 UTF-8 后重试"}), 400
     else:
         data = request.get_json(silent=True) or {}
-        raw_text = data.get("text", "")
+        raw_text = data.get("text", "").removeprefix("\ufeff")
         title = data.get("title", "")
         genre = data.get("genre", "都市言情")
 
@@ -3163,11 +3236,11 @@ def api_save_prompt_settings():
 def api_list_trash():
     token = _request_token()
     items = []
-    for p in sorted(TRASH_DIR.glob("*.md"), key=lambda x: x.stat().st_mtime, reverse=True):
+    for p in _recent_files(TRASH_DIR, "*.md"):
         try:
             meta = read_meta_only(p)
-        except Exception:
-            meta = {}
+        except (OSError, ValueError):
+            continue
         items.append({
             "file": p.name,
             "title": _mask_private_title(meta, meta.get("title", p.stem), token),
@@ -3232,14 +3305,17 @@ def api_list_chapter_backups():
     items = []
     metadata = {}
     if CHAPTER_BACKUP_DIR.exists():
-        for p in sorted(CHAPTER_BACKUP_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+        for p in _recent_files(CHAPTER_BACKUP_DIR, "*.json"):
             snap = load_chapter_backup(p.name) or {}
             novel = snap.get("novel", "")
-            if not novel or snap.get("in_trash"):
+            if not isinstance(novel, str) or not novel or snap.get("in_trash"):
                 continue
             if novel not in metadata:
-                novel_path = safe_novel_path(novel)
-                metadata[novel] = read_meta_only(novel_path) if novel_path else {}
+                try:
+                    novel_path = safe_novel_path(novel)
+                    metadata[novel] = read_meta_only(novel_path) if novel_path else {}
+                except (OSError, ValueError):
+                    continue
             novel_meta = metadata[novel]
             if _deny_private(novel_meta, token) or _deny_private(snap, token):
                 continue
@@ -3705,7 +3781,7 @@ def api_delete_chapter(name):
 
     with lock_novel(p.stem):
         data = request.get_json(force=True) or {}
-        idx = int(data.get("index", -1))
+        idx = _request_int(data, "index", minimum=0)
         meta, chapters, _ = parse_novel(p)
         if _deny_private(meta, _request_token(data)):
             return jsonify({"error": "隐私书架已锁定，请先输入隐私密码", "locked": True}), 403
@@ -3853,7 +3929,7 @@ def api_rewrite_chapter(name):
     if not p:
         return jsonify({"error": "小说不存在"}), 404
     data = request.get_json(force=True) or {}
-    idx = int(data.get("index", -1))
+    idx = _request_int(data, "index", minimum=0)
     meta, chapters, _ = parse_novel(p)
     if _deny_private(meta, _request_token(data)):
         return jsonify({"error": "隐私书架已锁定，请先输入隐私密码", "locked": True}), 403
@@ -3864,6 +3940,7 @@ def api_rewrite_chapter(name):
         return jsonify({"error": "原作章节不可重写"}), 400
     if idx >= len(chapters):
         return jsonify({"error": "章节下标越界"}), 400
+    per = _request_int(data, "per_chapter_words", 3000)
     job = new_job("rewrite", 1, p.stem)
     job["private"] = bool(meta.get("private"))
     payload = {
@@ -3871,14 +3948,12 @@ def api_rewrite_chapter(name):
         "_target_revision": _manuscript_revision(p),
         "novel_name": p.stem,
         "chapter_index": idx,
-        "per_chapter_words": int(data.get("per_chapter_words") or 3000),
+        "per_chapter_words": per,
         "provider_id": data.get("provider_id"),
         "twist": data.get("twist", ""),
         "extra": data.get("extra", ""),
     }
-    t = threading.Thread(target=run_job_safe, args=(job, payload), daemon=True)
-    t.start()
-    return jsonify({"job_id": job["id"]})
+    return _launch_job(job, payload, p.stem)
 
 
 @app.post("/api/suggest-titles")
@@ -4235,9 +4310,7 @@ def api_analyze():
     if not text and not data.get("source_intro") and not data.get("source_title"):
         return jsonify({"error": "请提供原文，或至少提供书名和简介。"}), 400
     job = new_job("analyze", 1)
-    t = threading.Thread(target=run_job_safe, args=(job, {**data, "mode": "analyze"}), daemon=True)
-    t.start()
-    return jsonify({"job_id": job["id"]})
+    return _launch_job(job, {**data, "mode": "analyze"})
 
 
 @app.post("/api/generate-variants")
@@ -4370,6 +4443,9 @@ def api_generate():
     if target_book and book_busy(target_book):
         return jsonify({"error": f"小说《{target_book}》正在生成中，请勿重复提交", "busy": True}), 409
 
+    for field, minimum in (("start_para", 0), ("per_chapter_words", 1)):
+        if field in data:
+            data[field] = _request_int(data, field, minimum=minimum)
     mode = data.get("mode")
     if mode == "original":
         if not data.get("outline"):
@@ -4377,38 +4453,29 @@ def api_generate():
         outline, general = _original_outline(data["outline"])
         if not outline and not general:
             return jsonify({"error": "章节大纲为空"}), 400
-        try:
-            n = int(data.get("chapters") or len(outline) or 10)
-        except (TypeError, ValueError):
-            return jsonify({"error": "章节数无效"}), 400
+        n = _request_int(data, "chapters", len(outline) or 10)
         if outline:
-            n = min(n, len(outline)) if n > 0 else len(outline)
-        if n < 1:
-            return jsonify({"error": "章节数应为正整数"}), 400
+            n = min(n, len(outline))
         data["chapters"] = n
         job = new_job("original", n)
     elif mode in ("continuation", "fanfic"):
-        n = int(data.get("chapters") or 1)
+        n = _request_int(data, "chapters", 1)
         job = new_job(mode, n)
     else:
         return jsonify({"error": "未知生成模式"}), 400
 
     if data.get("novel_name"):
         update_job(job, novel_name=target_book, private=private_target)
-    if target_book:
-        if not acquire_book(target_book, holder=job["id"]):
-            return jsonify({"error": f"小说《{target_book}》正在生成中，请勿重复提交", "busy": True}), 409
-
-    t = threading.Thread(target=run_job_safe, args=(job, data, target_book), daemon=True)
-    t.start()
-    return jsonify({"job_id": job["id"]})
+    return _launch_job(job, data, target_book)
 
 
 @app.before_request
 def _check_job_access():
     if request.endpoint not in ("api_get_job", "api_cancel_job", "api_job_stream"):
         return
-    job = JOBS.get(request.view_args["job_id"])
+    with JOBS_LOCK:
+        _prune_jobs()
+        job = JOBS.get(request.view_args["job_id"])
     if not job:
         return
     if job.get("private") and not can_access_private(_request_token()):

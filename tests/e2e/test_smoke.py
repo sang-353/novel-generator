@@ -69,6 +69,28 @@ def test_smoke_page_load_and_views_navigation(page, live_server):
     monitor.assert_no_errors("进入 Studio 阅读器视图")
 
 
+def _button_state_after_click(original):
+    # 用点击前的元素句柄，避免 :visible 的序号漂移或等待已消失的按钮。
+    if not original.is_visible():
+        return "detached", False
+    return original.get_attribute("class") or "", original.is_disabled()
+
+
+@pytest.mark.parametrize("change", ["hide", "replace"])
+def test_button_probe_keeps_original_identity(page, change):
+    import time
+    page.set_content('<button class="first">A</button>')
+    btn = page.locator("button:visible").first
+    original = btn.element_handle()
+    if change == "hide":
+        original.evaluate("el => el.hidden = true")
+    else:
+        original.evaluate("""el => el.outerHTML = '<button class="other">B</button>'""")
+    start = time.monotonic()
+    assert _button_state_after_click(original) == ("detached", False)
+    assert time.monotonic() - start < 5
+
+
 def test_smoke_visible_buttons_click_response(page, live_server):
     """
     冒烟测试遍历每个主视图内所有可见的 button、a、[role=button]：
@@ -138,15 +160,16 @@ def test_smoke_visible_buttons_click_response(page, live_server):
             # 记录点击前的基线状态
             req_count_before = len(network_requests)
             url_before = page.url
-            class_before = btn.get_attribute("class") or ""
+            original = btn.element_handle()
+            class_before = original.get_attribute("class") or ""
             og_shell_before = page.locator("#og_shell").get_attribute("class") or "" if view_hash == "#original" else ""
 
             # 点击按钮
             try:
-                btn.click(timeout=1000)
+                original.click(timeout=1000)
             except Exception:
                 try:
-                    btn.click(force=True, timeout=1000)
+                    original.click(force=True, timeout=1000)
                 except Exception:
                     pass
 
@@ -160,13 +183,7 @@ def test_smoke_visible_buttons_click_response(page, live_server):
             # 2. 验证产生可观察的变化
             req_count_after = len(network_requests)
             url_after = page.url
-            try:
-                class_after = btn.get_attribute("class") or ""
-                btn_disabled = btn.is_disabled()
-            except Exception:
-                # 元素在点击后从 DOM 中销毁或重新渲染（如删除/切换），属于明确的可观察变化
-                class_after = "detached"
-                btn_disabled = False
+            class_after, btn_disabled = _button_state_after_click(original)
             og_shell_after = page.locator("#og_shell").get_attribute("class") or "" if view_hash == "#original" else ""
 
             toast_count = page.locator(".toast:visible, #toast:visible").count()

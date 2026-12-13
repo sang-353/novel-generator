@@ -954,3 +954,114 @@ def test_stream_shorter_next_chapter(monkeypatch):
     assert [e["text"] for e in events if e["type"] == "chunk"] == ["first-long", "short"]
     assert events[1]["offset"] == 0
     assert events[-1]["status"] == "done"
+
+
+@pytest.mark.parametrize("endpoint,params", [
+    ("generate", {"chapters": "bad"}), ("generate", {"per_chapter_words": 0}),
+    ("generate", {"chapters": -2}), ("generate", {"start_para": False}),
+    ("generate", {"mode": "original", "outline": ["item"], "chapters": 0}),
+    ("novels/Nums/chapters/delete", {"index": 0.7}),
+    ("novels/Nums/chapters/rewrite", {"index": None}),
+    ("novels/Nums/chapters/rewrite", {"index": 0, "per_chapter_words": "bad"}),
+    ("novel/original/stage/beats", {"stage_index": "bad"}),
+    ("novel/original/stage/start", {"stage_index": []}),
+    ("novel/original/stage/checkpoint", {"stage_index": -1}),
+])
+def test_invalid_numeric_inputs_are_rejected_before_work(monkeypatch, endpoint, params):
+    import app
+    monkeypatch.setattr(app.app, "testing", False)
+    monkeypatch.setattr(app, "JOBS", {})
+    monkeypatch.setattr(app, "ACTIVE_BOOKS", {})
+    monkeypatch.setattr(app.threading.Thread, "start", lambda self: None)
+    from original_studio import engine
+    monkeypatch.setattr(engine, "ACTIVE_RUNNERS", {})
+    path = app.NOVELS_DIR / "Nums.md"
+    app.write_novel(path, {"title": "Nums"}, [{"title": "A", "content": "abc"}])
+    before = path.read_bytes()
+    response = app.app.test_client().post("/api/" + endpoint, json={
+        "mode": "continuation", "novel_id": "Nums", **params})
+    assert response.status_code == 400 and response.get_json()["error"]
+    assert not app.JOBS and not app.ACTIVE_BOOKS
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("endpoint", ["generate", "analyze", "novels/Launch/chapters/rewrite"])
+def test_launch_failure_cleans_job_and_ownership(monkeypatch, endpoint):
+    import app
+    monkeypatch.setattr(app.app, "testing", False)
+    monkeypatch.setattr(app, "JOBS", {})
+    monkeypatch.setattr(app, "ACTIVE_BOOKS", {"Other": "owner"})
+    app.write_novel(app.NOVELS_DIR / "Launch.md", {"title": "Launch"},
+                    [{"title": "A", "content": "saved"}])
+
+    def fail_start(thread):
+        raise RuntimeError("cannot start")
+
+    monkeypatch.setattr(app.threading.Thread, "start", fail_start)
+    res = app.app.test_client().post("/api/" + endpoint, json={
+        "mode": "continuation", "novel_name": "Launch", "index": 0, "source_title": "Launch"})
+    assert res.status_code == 503 and res.get_json()["error"]
+    assert app.ACTIVE_BOOKS == {"Other": "owner"}
+    assert not app.JOBS
+
+
+def test_job_retention_preserves_active_and_recent(monkeypatch):
+    import app
+    from types import SimpleNamespace
+    now = 100
+    monkeypatch.setattr(app, "JOBS", {})
+    monkeypatch.setattr(app, "_JOB_FINISHED", {}, raising=False)
+    monkeypatch.setattr(app, "time", SimpleNamespace(monotonic=lambda: now))
+    active = app.new_job("analyze", 1)
+    for i in range(129):
+        job = app.new_job("rewrite", 1)
+        app.update_job(job, status=("done", "error", "cancelled")[i % 3])
+    assert len(app.JOBS) == 129
+    assert job["id"] in app.JOBS and active["id"] in app.JOBS
+    now += 3601
+    assert app.app.test_client().get("/api/jobs/" + job["id"]).status_code == 404
+    assert list(app.JOBS) == [active["id"]]
+
+
+@pytest.mark.parametrize("route", ["novels", "novels/private", "trash", "trash/chapters"])
+def test_list_survives_disappearing_file(monkeypatch, route):
+    import app
+    directory = {"trash": app.TRASH_DIR, "trash/chapters": app.CHAPTER_BACKUP_DIR}.get(route, app.NOVELS_DIR)
+    directory.mkdir(exist_ok=True, parents=True)
+    for title in ("gone", "keep"):
+        if route == "trash/chapters":
+            p = directory / (title + ".json")
+            p.write_text(json.dumps(dict(novel=title, index=0, title=title, content="sample")), encoding="utf8")
+        else:
+            app.write_novel(directory / (title + ".md"), {"title": title, "private": route.endswith("private")}, [])
+    original = Path.stat
+
+    def move_during_list(path, *args, **kwargs):
+        if path.parent == directory and path.stem == "gone":
+            raise FileNotFoundError("moved")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", move_during_list)
+    res = app.app.test_client().get("/api/" + route)
+    assert res.status_code == 200
+    assert [item["title"] for item in res.get_json()] == ["keep"]
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "gbk", "gb18030"])
+def test_txt_import_decodes_without_replacement(encoding):
+    import app
+    from io import BytesIO
+    body = "校验" + ("𠀀" if encoding == "gb18030" else "")
+    raw = ("第一章 检查\n" + body + "\n第二章 核对\nend").encode(encoding)
+    res = app.app.test_client().post("/api/novels/import-txt", data={"file": (BytesIO(raw), "decode.txt")})
+    assert res.status_code == 200
+    chapters = app.parse_novel(app.NOVELS_DIR / "decode.md")[1]
+    assert [(c["title"], c["content"]) for c in chapters] == [("第一章 检查", body), ("第二章 核对", "end")]
+
+
+def test_txt_import_rejects_undecodable_bytes():
+    import app
+    from io import BytesIO
+    res = app.app.test_client().post("/api/novels/import-txt", data={"file": (BytesIO(b"\xff"), "bad.txt")})
+    assert res.status_code == 400
+    assert not (app.NOVELS_DIR / "bad.md").exists()

@@ -2,6 +2,26 @@
 
 // ==================== 续写 / 同人 ====================
 let styleProfile = null;
+let profileSourceRevision = 0;
+let currentAnalysis = null;
+
+function invalidateSourceProfile() {
+  profileSourceRevision++;
+  if (currentAnalysis) clearInterval(currentAnalysis);
+  currentAnalysis = null;
+  styleProfile = null;
+  for (const id of ['ct_style_card', 'ct_bible_card', 'ct_analyze_progress', 'ct_analyze_cancel', 'ct_variants_wrap']) {
+    const el = $(id);
+    if (el) el.style.display = 'none';
+  }
+  const status = $('ct_status');
+  if (status) status.textContent = '';
+  const variants = $('btn_continue_variants');
+  if (variants) variants.disabled = true;
+  updateShortHint();
+}
+
+on('ct_source_title', 'input', invalidateSourceProfile);
 
 function continuationPayload() {
   return {
@@ -50,15 +70,19 @@ function updateShortHint() {
   const t = $('ct_source_text').value.trim();
   const btn = $('btn_continue');
   const status = $('ct_status');
+  if (activePollingTimers.ct) return;
   if (!styleProfile && t && t.length <= 2000) {
     btn.disabled = false;
     status.textContent = '文本较短，可直接「开始续写」（将自动快速分析风格）';
-  } else if (!styleProfile && !t) {
+  } else if (!styleProfile) {
     btn.disabled = true;
     status.textContent = '';
   }
 }
-on('ct_source_text', 'input', countParagraphs);
+on('ct_source_text', 'input', () => {
+  invalidateSourceProfile();
+  countParagraphs();
+});
 
 on('ct_file', 'change', e => {
   const f = e.target.files[0]; if (!f) return;
@@ -73,6 +97,7 @@ on('ct_file', 'change', e => {
     }
     if (text === null) { toast('无法识别文件编码'); return; }
     $('ct_source_text').value = text;
+    invalidateSourceProfile();
     countParagraphs();
     toast('已读取文件（' + enc + '）');
   };
@@ -121,13 +146,17 @@ function parseStyleProfile(sp) {
 
 on('btn_analyze', async () => {
   const btn = $('btn_analyze'); btn.disabled = true;
+  if (currentAnalysis) clearInterval(currentAnalysis);
+  const revision = ++profileSourceRevision;
+  const source = continuationPayload();
   setStatus('ct_status', '通读分析中…');
   $('ct_analyze_progress').style.display = 'block';
   setBar('ct_analyze_bar', 0);
   $('ct_analyze_text').textContent = '准备中…';
   const cancelBtn = $('ct_analyze_cancel');
   try {
-    const d = await api('/api/analyze', 'POST', continuationPayload());
+    const d = await api('/api/analyze', 'POST', source);
+    if (revision !== profileSourceRevision) return;
     cancelBtn.style.display = 'inline-block';
     cancelBtn.onclick = async () => {
       try { await api('/api/jobs/' + d.job_id + '/cancel', 'POST'); toast('已发送取消请求…'); }
@@ -135,9 +164,10 @@ on('btn_analyze', async () => {
     };
     const t0 = Date.now();
     let failCount = 0;
-    const timer = setInterval(async () => {
+    const timer = singleFlightPoll(async () => {
       try {
         const j = await api('/api/jobs/' + d.job_id);
+        if (revision !== profileSourceRevision) return;
         failCount = 0;
         const pct = j.total ? Math.round(j.current / j.total * 100) : 0;
         setBar('ct_analyze_bar', pct);
@@ -164,7 +194,7 @@ on('btn_analyze', async () => {
             $('btn_continue').disabled = false;
             if ($('btn_continue_variants')) $('btn_continue_variants').disabled = false;
             // 按书名持久化档案，刷新后自动恢复查看
-            const srcTitle = $('ct_source_title').value.trim() || '未命名';
+            const srcTitle = source.source_title || '未命名';
             try { localStorage.setItem('novel_profile_' + srcTitle, JSON.stringify(styleProfile)); } catch (e) {}
             const step = j.step || '';
             if (step.includes('命中缓存')) setStatus('ct_status', '分析结果已命中缓存（未重新消耗额度）');
@@ -182,6 +212,7 @@ on('btn_analyze', async () => {
           setStatus('ct_status', '分析已取消');
         }
       } catch (e) {
+        if (revision !== profileSourceRevision) return;
         failCount++;
         if (failCount >= 6) {
           clearInterval(timer); cancelBtn.style.display = 'none';
@@ -191,8 +222,12 @@ on('btn_analyze', async () => {
         }
       }
     }, 1200);
-  } catch (e) { setStatus('ct_status', '失败：' + e.message); toast(e.message); }
-  btn.disabled = false;
+    currentAnalysis = timer;
+  } catch (e) {
+    if (revision === profileSourceRevision) { setStatus('ct_status', '失败：' + e.message); toast(e.message); }
+  } finally {
+    btn.disabled = false;
+  }
 });
 on('btn_reanalyze', () => {
   const btn = $('btn_analyze');
@@ -307,6 +342,25 @@ function profileToBible(sp) {
 }
 
 // ==================== P2: 续写 2 选 1 候选小样流程 ====================
+function normalizeVariantCards(rows) {
+  if (!Array.isArray(rows)) return [];
+  const text = value => typeof value === 'string' ? value.trim() : '';
+  const cards = [];
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const synopsis = text(row.synopsis);
+    const preview = text(row.preview) || text(row.content) || text(row.sample);
+    if (!preview && !synopsis) continue;
+    const id = text(row.id) || (cards.length ? 'B' : 'A');
+    cards.push({
+      id, title: text(row.title) || text(row.label) || '走向 ' + id,
+      synopsis: preview ? synopsis : '', preview: preview || synopsis,
+    });
+    if (cards.length === 2) break;
+  }
+  return cards;
+}
+
 async function runVariantsFlow(payload) {
   const wrap = $('ct_variants_wrap');
   const cardsBox = $('ct_variants_cards');
@@ -324,15 +378,15 @@ async function runVariantsFlow(payload) {
       instruction: payload.instruction || payload.extra || '顺应情节推进下章',
       provider_id: payload.provider_id
     });
-    const variants = (res && res.variants) || [];
+    const variants = normalizeVariantCards(res?.variants);
     if (!variants.length) throw new Error('未返回有效小样');
 
     cardsBox.innerHTML = variants.map(v => `
-      <div class="variant-card" data-id="${v.id}">
+      <div class="variant-card" data-id="${escapeHtml(v.id)}">
         <div>
           <div class="variant-card-head">
             <span class="variant-card-title">${escapeHtml(v.title || ('走向 ' + v.id))}</span>
-            <span class="variant-badge">方向 ${v.id}</span>
+            <span class="variant-badge">方向 ${escapeHtml(v.id)}</span>
           </div>
           <div class="variant-card-synopsis">${escapeHtml(v.synopsis || '')}</div>
           <div class="variant-card-preview">${escapeHtml(v.preview || '')}</div>
@@ -369,7 +423,7 @@ async function runVariantsFlow(payload) {
 on('btn_continue_variants', async () => {
   const payload = continuationPayload();
   payload.style_profile = styleProfile;
-  payload.bible = collectCtBible();
+  if (styleProfile) payload.bible = collectCtBible();
   await runVariantsFlow(payload);
 });
 
@@ -380,7 +434,7 @@ async function loadExistingNovelsIntoContinuation() {
     const novels = await api('/api/novels');
     const curVal = sel.value;
     sel.innerHTML = '<option value="">-- 选择书架中的已有小说 --</option>' +
-      novels.map(n => `<option value="${escapeHtml(n.name)}">${escapeHtml(n.title || n.name)} (${n.chapters_count || 0}章 · ${(n.type === 'fanfic' ? '同人' : (n.type === 'continuation' ? '续写' : '原创'))})</option>`).join('');
+      novels.map(n => `<option value="${escapeHtml(n.name)}">${escapeHtml(n.title || n.name)} (${n.chapters ?? n.chapters_count ?? 0}章 · ${(n.type === 'fanfic' ? '同人' : (n.type === 'continuation' ? '续写' : '原创'))})</option>`).join('');
     if (curVal) sel.value = curVal;
   } catch (e) {}
 }
@@ -405,7 +459,7 @@ on('btn_continue', async () => {
 
   const payload = continuationPayload();
   payload.style_profile = styleProfile;
-  payload.bible = collectCtBible();
+  if (styleProfile) payload.bible = collectCtBible();
   const useVariants = $('ct_use_variants') && $('ct_use_variants').checked;
   if (useVariants) {
     try {
@@ -428,6 +482,16 @@ on('btn_continue', async () => {
 // ==================== 任务轮询 ====================
 const activePollingStreams = {};
 const activePollingTimers = {};
+
+function singleFlightPoll(callback, delay) {
+  let pending = false;
+  return setInterval(async () => {
+    if (pending) return;
+    pending = true;
+    try { await callback(); }
+    finally { pending = false; }
+  }, delay);
+}
 
 function setGenerateButtonsDisabled(prefix, disabled) {
   if (prefix === 'ct') {
@@ -480,6 +544,7 @@ function startPolling(prefix, jobId, cardId, defaultTitle, doneAction = null) {
     const es = new EventSource(withToken('/api/jobs/' + jobId + '/stream'));
     activePollingStreams[prefix] = es;
     es.onmessage = e => {
+      if (activePollingStreams[prefix] !== es) return;
       try {
         const d = JSON.parse(e.data);
         if (d.type === 'chunk' && d.text) {
@@ -499,7 +564,7 @@ function startPolling(prefix, jobId, cardId, defaultTitle, doneAction = null) {
       } catch (err) {}
     };
     es.onerror = () => {
-      if (activePollingStreams[prefix]) {
+      if (activePollingStreams[prefix] === es) {
         try { activePollingStreams[prefix].close(); } catch (err) {}
         activePollingStreams[prefix] = null;
       }
@@ -516,9 +581,10 @@ function startPolling(prefix, jobId, cardId, defaultTitle, doneAction = null) {
     };
   }
 
-  const timer = setInterval(async () => {
+  const timer = singleFlightPoll(async () => {
     try {
       const j = await api('/api/jobs/' + jobId);
+      if (activePollingTimers[prefix] !== timer) return;
       failCount = 0;
       const pct = j.total ? Math.round(j.current / j.total * 100) : 0;
       setBar(prefix + '_progress_bar', pct);
@@ -580,6 +646,7 @@ function startPolling(prefix, jobId, cardId, defaultTitle, doneAction = null) {
         toast('任务已取消');
       }
     } catch (e) {
+      if (activePollingTimers[prefix] !== timer) return;
       failCount++;
       if (failCount >= 6) {
         clearInterval(timer);
@@ -616,6 +683,8 @@ async function novelForCard(novelName) {
 
 // 打开续写卡片（阅读器「继续续写」或轮次完成后）
 async function openContinueCard(novelName, mode, opts = {}) {
+  cleanupRoundModalState();
+  const epoch = roundEpoch;
   roundNovelName = novelName; roundMode = mode; roundChapterIdx = null;
   // 先把卡片弹出来，再去取数据；取数期间「开始续写」置灰
   $('rm_title').textContent = (opts.fromRound ? '本轮续写完成' : '续写') + '《' + novelName + '》';
@@ -645,6 +714,7 @@ async function openContinueCard(novelName, mode, opts = {}) {
   });
   try {
     const d = await novelForCard(novelName);
+    if (epoch !== roundEpoch) return;
     const meta = d.meta;
     roundProviderId = meta.provider_id || null;
     $('rm_title').textContent = (opts.fromRound ? '本轮续写完成' : '续写') + '《' + (meta.title || novelName) + '》';
@@ -661,6 +731,7 @@ async function openContinueCard(novelName, mode, opts = {}) {
     $('rm_start').disabled = false;
     await loadProviderSelectsInto('rm_provider', roundProviderId);
   } catch (e) {
+    if (epoch !== roundEpoch) return;
     $('rm_summary').textContent = '加载失败：' + e.message;
     toast('加载失败：' + e.message);
   }
@@ -668,6 +739,8 @@ async function openContinueCard(novelName, mode, opts = {}) {
 
 // 打开重写卡片
 async function openRewriteCard(novelName, chapterIdx) {
+  cleanupRoundModalState();
+  const epoch = roundEpoch;
   roundNovelName = novelName; roundMode = 'rewrite'; roundChapterIdx = chapterIdx;
   $('rm_title').textContent = '重写《' + novelName + '》';
   $('rm_summary').textContent = '加载中…';
@@ -694,6 +767,7 @@ async function openRewriteCard(novelName, chapterIdx) {
   });
   try {
     const d = await novelForCard(novelName);
+    if (epoch !== roundEpoch) return;
     const meta = d.meta;
     const ch = d.chapters[chapterIdx];
     roundProviderId = meta.provider_id || null;
@@ -703,6 +777,7 @@ async function openRewriteCard(novelName, chapterIdx) {
     $('rm_start').disabled = false;
     await loadProviderSelectsInto('rm_provider', roundProviderId);
   } catch (e) {
+    if (epoch !== roundEpoch) return;
     $('rm_summary').textContent = '加载失败：' + e.message;
     toast('加载失败：' + e.message);
   }
@@ -722,8 +797,10 @@ function showRoundProgress() {
 }
 
 let roundJobId = null, roundTimer = null, roundEs = null;
+let roundEpoch = 0;
 
 function cleanupRoundModalState() {
+  roundEpoch++;
   if (roundTimer) { clearInterval(roundTimer); roundTimer = null; }
   if (roundEs) { roundEs.close(); roundEs = null; }
   roundJobId = null;
@@ -754,20 +831,20 @@ async function runRoundVariantsFlow() {
       instruction: $('rm_instruction').value.trim() || '继续推进剧情',
       provider_id: $('rm_provider').value
     });
-    const variants = (res && res.variants) || [];
+    const variants = normalizeVariantCards(res?.variants);
     if (!variants.length) throw new Error('未返回有效小样');
 
     cardsBox.innerHTML = variants.map(v => `
-      <div class="variant-card" data-id="${v.id}">
+      <div class="variant-card" data-id="${escapeHtml(v.id)}">
         <div>
           <div class="variant-card-head">
             <span class="variant-card-title">${escapeHtml(v.title || ('走向 ' + v.id))}</span>
-            <span class="variant-badge">方向 ${v.id}</span>
+            <span class="variant-badge">方向 ${escapeHtml(v.id)}</span>
           </div>
           <div class="variant-card-synopsis">${escapeHtml(v.synopsis || '')}</div>
           <div class="variant-card-preview">${escapeHtml(v.preview || '')}</div>
         </div>
-        <button type="button" class="primary variant-select-btn" data-id="${v.id}">✅ 采纳此走向并开始续写 →</button>
+        <button type="button" class="primary variant-select-btn" data-id="${escapeHtml(v.id)}">✅ 采纳此走向并开始续写 →</button>
       </div>
     `).join('');
 
@@ -801,7 +878,9 @@ on('rm_start', async () => {
 });
 
 async function startRoundJob(extraInstruction = null) {
-  if (!roundNovelName) return;
+  if (!roundNovelName || roundTimer) return;
+  const epoch = ++roundEpoch;
+  const novelName = roundNovelName;
   const providerId = $('rm_provider').value;
   showRoundProgress();
   const cancelBtn = $('rm_cancel_job');
@@ -844,6 +923,7 @@ async function startRoundJob(extraInstruction = null) {
       });
       jobId = r.job_id;
     }
+    if (epoch !== roundEpoch) return;
     roundJobId = jobId;
     cancelBtn.style.display = 'inline-block';
     cancelBtn.onclick = async () => {
@@ -854,7 +934,9 @@ async function startRoundJob(extraInstruction = null) {
     if (roundEs) { roundEs.close(); roundEs = null; }
     try {
       roundEs = new EventSource(withToken('/api/jobs/' + jobId + '/stream'));
-      roundEs.onmessage = e => {
+      const es = roundEs;
+      es.onmessage = e => {
+        if (roundEs !== es) return;
         try {
           const d = JSON.parse(e.data);
           if (d.type === 'chunk' && d.text) {
@@ -870,14 +952,15 @@ async function startRoundJob(extraInstruction = null) {
           }
         } catch (err) {}
       };
-      roundEs.onerror = () => { if (roundEs) { roundEs.close(); roundEs = null; } };
+      es.onerror = () => { if (roundEs === es) { es.close(); roundEs = null; } };
     } catch (err) {}
 
     // 卡片内轮询进度
     let failCount = 0;
-    roundTimer = setInterval(async () => {
+    roundTimer = singleFlightPoll(async () => {
       try {
         const j = await api('/api/jobs/' + jobId);
+        if (epoch !== roundEpoch || roundJobId !== jobId) return;
         failCount = 0;
         const pct = j.total ? Math.round(j.current / j.total * 100) : 0;
         setBar('rm_bar', pct);
@@ -897,7 +980,13 @@ async function startRoundJob(extraInstruction = null) {
           cancelBtn.style.display = 'none';
           $('rm_progress_text').textContent = '完成';
           toast('完成');
-          setTimeout(() => { closeRoundModal(); if (readerData && readerData.name === roundNovelName) openReader(roundNovelName, readerIdx, { reload: true }); }, 600);
+          setTimeout(() => {
+            if (epoch !== roundEpoch || roundJobId !== jobId) return;
+            closeRoundModal();
+            if (readerData?.name === novelName && readerActive() && !isEditingChapter) {
+              openReader(novelName, readerIdx, { reload: true });
+            }
+          }, 600);
         } else if (j.status === 'error') {
           clearInterval(roundTimer); roundTimer = null;
           if (roundEs) { roundEs.close(); roundEs = null; }
@@ -915,6 +1004,7 @@ async function startRoundJob(extraInstruction = null) {
           $('rm_close').textContent = '关闭';
         }
       } catch (e) {
+        if (epoch !== roundEpoch || roundJobId !== jobId) return;
         failCount++;
         if (failCount >= 6) {
           clearInterval(roundTimer); roundTimer = null;
@@ -927,6 +1017,7 @@ async function startRoundJob(extraInstruction = null) {
       }
     }, 1500);
   } catch (e) {
+    if (epoch !== roundEpoch) return;
     $('rm_progress_text').textContent = '失败：' + e.message;
     toast('失败：' + e.message);
     cancelBtn.style.display = 'none';

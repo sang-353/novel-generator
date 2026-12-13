@@ -947,3 +947,43 @@ def test_stage_disconnect_retries_and_finishes(page, live_server):
     page.evaluate("sources[1].handlers.stage_complete({})")
     expect(page.locator("#box_checkpoint")).to_be_visible()
     assert page.evaluate("JSON.parse(localStorage.novel_og_studio_draft_v2).activeJobId") is None
+
+
+def test_stage_cache_follows_title_stage_and_reload(page, live_server):
+    page.route("**/api/novel/original/stage/beats", lambda r: r.fulfill(json={
+        "data": {"beats": [{"title": "stage-" + str(r.request.post_data_json["stage_index"])}]}}))
+    page.goto(live_server)
+    page.wait_for_selector("#view-original.active")
+    page.evaluate("goToStep(4,1)")
+    page.evaluate("regenerateStageBeats(1)")
+    assert "stage-1" in page.locator("#beats_list").text_content()
+    page.evaluate("selectStage(2)")
+    assert page.locator("#beats_list li").count() == 0
+    page.evaluate("regenerateStageBeats(2)")
+    page.evaluate("selectStage(1)")
+    assert "stage-1" in page.locator("#beats_list").text_content()
+    page.reload()
+    expect(page.locator("#beats_list")).to_contain_text("stage-1")
+    page.evaluate("goToStep(1)")
+    page.fill("#val_title", "Different")
+    assert page.locator("#beats_list li").count() == 0
+    assert page.evaluate("JSON.parse(localStorage.novel_og_studio_draft_v2).beatsByStage") == {}
+
+
+def test_late_beats_do_not_cross_stages(page, live_server):
+    page.goto(live_server)
+    page.wait_for_selector("#view-original.active")
+    page.evaluate("""() => {
+      const orig = window.api;
+      window.api = (url,...args) => url.endsWith('/stage/beats') ?
+        new Promise(r=>{ window.finishBeats = r; }) : orig(url,...args);
+      goToStep(4,1);
+      window.pendingBeats = regenerateStageBeats(1);
+    }""")
+    page.wait_for_function("typeof finishBeats === 'function'")
+    page.evaluate("""async () => {
+      selectStage(2);
+      finishBeats({data:{beats:[{title:'stale-probe'}]}});
+      await pendingBeats;
+    }""")
+    assert "stale-probe" not in page.locator("#beats_list").text_content()
