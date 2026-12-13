@@ -20,6 +20,7 @@ import secrets
 import socket
 import sys
 import threading
+import tempfile
 import time
 import uuid
 import zipfile
@@ -367,12 +368,12 @@ def chat(messages, max_tokens=2000, temperature=None, json_mode=False, timeout=3
                                     txt = delta.get("content") or ""
                                     if txt:
                                         chunks.append(txt)
-                                        try:
-                                            on_chunk(txt)
-                                        except Exception:
-                                            pass
+                                        on_chunk(txt)
                                     if c0.get("finish_reason"):
                                         finish_reason = c0.get("finish_reason")
+                            except JobCancelledError:
+                                r.close()
+                                raise
                             except Exception:
                                 pass
                     return "".join(chunks), finish_reason or "stop"
@@ -980,6 +981,7 @@ def find_existing_profile(title):
     if not title:
         return None
     title = title.strip()
+    match = None
     for p in NOVELS_DIR.glob("*.md"):
         try:
             meta = read_meta_only(p)
@@ -991,9 +993,11 @@ def find_existing_profile(title):
         if not prof:
             continue
         t = (meta.get("title") or p.stem).strip()
-        if title in t or t in title:
-            return prof
-    return None
+        if title and t in (title, f"{title}·续写"):
+            if match is not None:
+                return None
+            match = prof
+    return match
 
 
 def _snapshot_matches(snap, name, idx, meta):
@@ -1806,6 +1810,8 @@ def run_continuation_job(job, data):
                 return msgs
 
             content = generate_text(mk_msgs, max_chars=int(per * 1.6), provider_id=provider_id, on_chunk=on_chunk)
+            if job.get("cancel"):
+                raise JobCancelledError()
             title_line, body = chapter_title_from(content, i)
 
             # 策略 3：相似度熔断重试守卫（仅在有前置章节且非第一章时比对）
@@ -1851,6 +1857,8 @@ def run_continuation_job(job, data):
                         title_line = f"{title_line}（续）"
 
             with lock_novel(path.stem):
+                if job.get("cancel"):
+                    raise JobCancelledError()
                 chapters.append({"title": title_line, "content": body})
                 meta["status"] = "generating"
                 revision = _write_generated(path, meta, chapters, revision)
@@ -1866,9 +1874,13 @@ def run_continuation_job(job, data):
         maybe_rollup_summary(meta, chapters, job, provider_id=provider_id)
 
         with lock_novel(path.stem):
+            if job.get("cancel"):
+                raise JobCancelledError()
             meta["status"] = "done"
             _write_generated(path, meta, chapters, revision)
-        update_job(job, status="done", step="完成", message="生成完成", novel_name=path.stem)
+            update_job(job, status="done", step="完成", message="生成完成", novel_name=path.stem)
+    except JobCancelledError:
+        _finalize_cancelled(job, path, meta, chapters, revision)
     finally:
         release_book(path.stem, job["id"])
 
@@ -1932,8 +1944,8 @@ def run_analyze_job(job, data):
             update_job(job, status="cancelled", step="已取消", message="任务已取消")
             return
 
-        # 复用已建书留存的分析档案（同一本书只需分析一次）
-        existing = find_existing_profile(title)
+        # 提交原文时只认正文缓存，避免同名修订稿复用旧档案。
+        existing = None if text else find_existing_profile(title)
         if existing:
             update_job(job, status="done", step="已沿用本书档案",
                        message="已复用本书已保存的创作档案（未重新消耗额度）",
@@ -2025,8 +2037,7 @@ def run_rewrite_job(job, data):
 
         update_job(job, novel_name=p.stem, step=f"正在重写第 {num} 章…", current=1, streaming_text="")
         if job.get("cancel"):
-            _finalize_cancelled(job, p, meta, chapters, revision)
-            return
+            raise JobCancelledError()
 
         def on_chunk(token):
             if job.get("cancel"):
@@ -2037,6 +2048,8 @@ def run_rewrite_job(job, data):
         content = generate_text(mk_msgs, max_chars=int(per * 1.6), provider_id=provider_id, on_chunk=on_chunk)
         title_line, body = chapter_title_from(content, num)
         with lock_novel(p.stem):
+            if job.get("cancel"):
+                raise JobCancelledError()
             chapters[idx].update(title=title_line, content=body)
             meta["words"] = sum(len(re.sub(r"\s", "", c["content"])) for c in chapters)
             meta["story_summary"] = ""
@@ -2044,9 +2057,94 @@ def run_rewrite_job(job, data):
             meta["status"] = "done"
             meta.pop("error", None)
             _write_generated(p, meta, chapters, revision)
-        update_job(job, status="done", step="重写完成", message=f"第 {num} 章已重写", novel_name=p.stem)
+            update_job(job, status="done", step="重写完成", message=f"第 {num} 章已重写", novel_name=p.stem)
     finally:
         release_book(p.stem, job["id"])
+
+
+def _original_outline(value):
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return [], value.strip()
+    if isinstance(value, list):
+        return value, ""
+    if isinstance(value, dict):
+        chapters = value.get("chapters")
+        if isinstance(chapters, list):
+            return chapters, ""
+    return [], json.dumps(value, ensure_ascii=False)
+
+
+def run_original_job(job, data):
+    outline, general = _original_outline(data["outline"])
+    title = data.get("title") or "未命名小说"
+    provider = get_provider(data.get("provider_id"))
+    per = int(data.get("per_chapter_words") or 2500)
+    if data.get("novel_name"):
+        path = safe_novel_path(data["novel_name"])
+        if not path:
+            raise BookBusyError("原创作品已移动，请重新打开")
+        with lock_novel(path.stem):
+            revision = _manuscript_revision(path)
+            if revision != data.get("_target_revision", revision):
+                raise BookBusyError("目录已更新，请重新打开作品")
+            meta, chapters, _ = parse_novel(path, repair=False)
+    else:
+        path = unique_path(title)
+        revision = None
+        chapters = []
+        meta = {"title": title, "type": "original", "created": now_iso(),
+                "job_payload": data, "bible": data.get("bible") or extract_initial_bible({"job_payload": data})}
+    if not acquire_book(path.stem, holder=job["id"]):
+        raise BookBusyError("原创作品正在生成中")
+    try:
+        update_job(job, novel_name=path.stem)
+        meta.update(model_used=get_provider_meta(provider), provider_id=provider["id"])
+        meta.pop("error", None)
+        setup = build_original_setup(data)
+        for i in range(len(chapters), job["total"]):
+            if job.get("cancel"):
+                raise JobCancelledError()
+            item = outline[i] if outline else general
+            plan = json.dumps(item, ensure_ascii=False) if isinstance(item, dict) else str(item)
+            prompt = (f"{setup}\n前文：{context_from(chapters)}\n"
+                      f"第{i + 1}章大纲：{plan}\n请写约{per}字。")
+            update_job(job, current=i + 1, step=f"正在原创第 {i + 1} 章", streaming_text="")
+
+            def messages(sofar):
+                result = [{"role": "system", "content": ORIGINAL_SYS}, {"role": "user", "content": prompt}]
+                if sofar:
+                    result.extend([{"role": "assistant", "content": sofar},
+                                   {"role": "user", "content": "请继续完成本章，避免重复。"}])
+                return result
+
+            def on_chunk(token):
+                if job.get("cancel"):
+                    raise JobCancelledError()
+                with JOBS_LOCK:
+                    job["streaming_text"] += token
+
+            content = generate_text(messages, max_chars=int(per * 1.6),
+                                    provider_id=provider["id"], on_chunk=on_chunk)
+            heading, body = chapter_title_from(content, i + 1)
+            if not body.strip():
+                raise ValueError("模型未返回有效正文")
+            if isinstance(item, dict) and item.get("title"):
+                heading = str(item["title"]).strip().splitlines()[0]
+            with lock_novel(path.stem):
+                if job.get("cancel"):
+                    raise JobCancelledError()
+                chapters.append({"title": heading, "content": body})
+                meta["words"] = sum(len(re.sub(r"\s+", "", c["content"])) for c in chapters)
+                meta["status"] = "done" if len(chapters) == job["total"] else "generating"
+                revision = _write_generated(path, meta, chapters, revision)
+        update_job(job, status="done", step="完成", message="原创生成完成")
+    except JobCancelledError:
+        _finalize_cancelled(job, path, meta, chapters, revision)
+    finally:
+        release_book(path.stem, job["id"])
 
 
 def run_job_safe(job, data, target_book=None):
@@ -2054,10 +2152,14 @@ def run_job_safe(job, data, target_book=None):
         mode = data.get("mode")
         if mode == "analyze":
             run_analyze_job(job, data)
+        elif mode == "original":
+            run_original_job(job, data)
         elif mode == "rewrite":
             run_rewrite_job(job, data)
         else:
             run_continuation_job(job, data)
+    except JobCancelledError:
+        update_job(job, status="cancelled", step="已取消", message="任务已取消")
     except BookBusyError as e:
         # 同书并发被拒：只报错，不改动书文件状态
         update_job(job, status="error", step="失败", message=str(e), error=str(e))
@@ -2502,8 +2604,109 @@ def _locked_novel_route(handler):
     return locked
 
 
+_BUNDLE_LOCK = threading.RLock()
+_BUNDLE_SUFFIXES = (".md", ".spec.json", ".runtime.json", ".bible.json")
+
+
+def _bundle_occupied(directory, stem):
+    return any((directory / (stem + suffix)).exists() for suffix in _BUNDLE_SUFFIXES)
+
+
+def _free_bundle_path(directory, stem):
+    candidate = stem
+    serial = 2
+    while _bundle_occupied(directory, candidate):
+        suffix = f"({serial})"
+        candidate = stem[:60 - len(suffix)] + suffix
+        serial += 1
+    return directory / (candidate + ".md")
+
+
+def _move_novel_bundle(source, target, title=None):
+    """先准备文件，再发布正文。任一步失败时按逆序恢复原件。"""
+    with lock_novel(target.stem):
+        if source != target and (_bundle_occupied(target.parent, target.stem) or book_busy(target.stem)):
+            raise FileExistsError("目标书名或关联文件已存在")
+        meta = read_meta_only(source)
+        if title is not None:
+            meta["title"] = title
+        if "id" in meta:
+            meta["id"] = target.stem
+        for kind in ("spec", "runtime"):
+            if kind + "_ref" in meta:
+                meta[kind + "_ref"] = f"{target.stem}.{kind}.json"
+        in_trash = target.parent == TRASH_DIR
+        moving = []
+        for suffix in _BUNDLE_SUFFIXES[1:]:
+            src = source.parent / (source.stem + suffix)
+            if not src.exists():
+                continue
+            raw = src.read_bytes()
+            if suffix == ".spec.json" and title is not None:
+                spec = json.loads(raw)
+                spec.setdefault("meta", {})["title"] = title
+                raw = json.dumps(spec, ensure_ascii=False, indent=2).encode()
+            moving.append((src, target.parent / (target.stem + suffix), raw))
+
+        for path in CHAPTER_BACKUP_DIR.glob("*.json"):
+            snap = load_chapter_backup(path.name)
+            if not snap or snap.get("novel") != source.stem:
+                continue
+            if snap.get("book_id") and snap["book_id"] != meta.get("snapshot_book_id"):
+                continue
+            if bool(snap.get("in_trash")) != (source.parent == TRASH_DIR):
+                continue
+            snap.update(novel=target.stem, in_trash=in_trash, private=bool(meta.get("private")))
+            moving.append((path, path, json.dumps(snap, ensure_ascii=False).encode()))
+
+        with source.open(encoding="utf-8-sig", newline="") as stream:
+            _read_frontmatter(stream)
+            body = stream.read()
+        header = "---\n" + json.dumps(meta, ensure_ascii=False) + "\n---\n"
+        moving.append((source, target, (header + body).encode()))
+        staging = Path(tempfile.mkdtemp(prefix=".bundle-", dir=source.parent))
+        rollback = []
+        cleanup = True
+        try:
+            for i, (_, _, raw) in enumerate(moving):
+                (staging / f"new-{i}").write_bytes(raw)
+            for i, (src, dst, _) in enumerate(moving):
+                backup = staging / f"old-{i}"
+                os.replace(src, backup)
+                rollback.append((backup, src))
+                os.replace(staging / f"new-{i}", dst)
+                rollback.append((dst, staging / f"new-{i}"))
+        except Exception:
+            cleanup = False
+            for current, original in reversed(rollback):
+                os.replace(current, original)
+            cleanup = True
+            raise
+        finally:
+            # 若回滚本身失败则保留原件，避免清理掉唯一副本。
+            if cleanup:
+                for path in staging.iterdir():
+                    path.unlink()
+                staging.rmdir()
+
+
+def _bundle_route(handler):
+    @wraps(handler)
+    def move(name):
+        if sanitize_filename(name) != name:
+            return jsonify({"error": "作品名称无效"}), 404
+        try:
+            with _BUNDLE_LOCK, lock_novel(name):
+                return handler(name)
+        except FileExistsError as exc:
+            return jsonify({"error": str(exc)}), 409
+        except (OSError, ValueError) as exc:
+            return jsonify({"error": f"关联文件处理失败：{exc}"}), 500
+    return move
+
+
 @app.delete("/api/novels/<name>")
-@_locked_novel_route
+@_bundle_route
 def api_delete_novel(name):
     token = _request_token()
     p = safe_novel_path(name)
@@ -2513,21 +2716,14 @@ def api_delete_novel(name):
         return jsonify({"error": "隐私书架已锁定，请先输入隐私密码", "locked": True}), 403
     if book_busy(p.stem):
         return jsonify({"error": "小说正在生成中，暂时无法删除小说"}), 409
-    # 不直接删除：移入回收站（_trash），可恢复
-    try:
-        TRASH_DIR.mkdir(parents=True, exist_ok=True)
-        target = TRASH_DIR / p.name
-        i = 2
-        while target.exists():
-            target = TRASH_DIR / f"{p.stem}({i}).md"
-            i += 1
-        p.rename(target)
-        return jsonify({"ok": True, "trashed": target.name})
-    except Exception as e:
-        return jsonify({"error": "移入回收站失败：" + str(e)}), 500
+    TRASH_DIR.mkdir(parents=True, exist_ok=True)
+    target = _free_bundle_path(TRASH_DIR, p.stem)
+    _move_novel_bundle(p, target)
+    return jsonify({"ok": True, "trashed": target.name})
 
 
 @app.post("/api/novels/<name>/rename")
+@_bundle_route
 def api_rename_novel(name):
     token = _request_token()
     p = safe_novel_path(name)
@@ -2550,19 +2746,8 @@ def api_rename_novel(name):
         if not new_stem:
             return jsonify({"error": "小说标题不合法"}), 400
 
-        # 同名无需重命名文件
-        if new_stem == p.stem:
-            meta["title"] = new_title
-            write_novel(p, meta, chapters)
-            return jsonify({"ok": True, "old_name": name, "new_name": p.stem, "title": new_title})
-
         target = NOVELS_DIR / f"{new_stem}.md"
-        if target.exists():
-            return jsonify({"error": f"已存在名为《{new_title}》的小说，请更换名称"}), 409
-
-        meta["title"] = new_title
-        write_novel(p, meta, chapters)
-        p.rename(target)
+        _move_novel_bundle(p, target, new_title)
         return jsonify({"ok": True, "old_name": name, "new_name": target.stem, "title": new_title})
 
 
@@ -2675,12 +2860,9 @@ def api_chapter_history(name, idx):
     if idx < 0 or idx >= len(chapters):
         return jsonify({"error": "章节不存在"}), 404
 
-    prefix = f"{sanitize_filename(name)}_"
     snapshots = []
     if CHAPTER_BACKUP_DIR.exists():
         for f in CHAPTER_BACKUP_DIR.glob("*.json"):
-            if not f.name.startswith(prefix):
-                continue
             try:
                 data = load_chapter_backup(f.name)
                 if not data or not _snapshot_matches(data, p.stem, idx, meta):
@@ -2997,6 +3179,7 @@ def api_list_trash():
 
 
 @app.post("/api/trash/<name>/restore")
+@_bundle_route
 def api_restore_trash(name):
     p = TRASH_DIR / f"{name}.md"
     if not p.exists():
@@ -3004,25 +3187,28 @@ def api_restore_trash(name):
     data = request.get_json(silent=True) or {}
     if _deny_private(read_meta_only(p), _request_token(data)):
         return jsonify({"error": "隐私书架已锁定，请先输入隐私密码", "locked": True}), 403
-    target = unique_path(p.stem)
-    p.rename(target)
+    target = _free_bundle_path(NOVELS_DIR, p.stem)
+    _move_novel_bundle(p, target)
     return jsonify({"ok": True, "name": target.stem})
 
 
 @app.delete("/api/trash/<name>")
+@_bundle_route
 def api_purge_trash(name):
     p = TRASH_DIR / f"{name}.md"
     if not p.exists():
         return jsonify({"error": "回收站中不存在该书"}), 404
     if _deny_private(read_meta_only(p), _request_token()):
         return jsonify({"error": "隐私书架已锁定，请先输入隐私密码", "locked": True}), 403
+    for suffix in _BUNDLE_SUFFIXES[1:]:
+        (TRASH_DIR / (name + suffix)).unlink(missing_ok=True)
     p.unlink()
     return jsonify({"ok": True})
 
 
 # ---------- 章节备份（重写/删除前自动快照） ----------
 def _backup_restore_blocker(snap, meta):
-    if not meta:
+    if not meta or snap.get("in_trash"):
         return "原书不可用"
     if snap.get("book_id") and snap["book_id"] != meta.get("snapshot_book_id"):
         return "原作品已变更，无法将快照恢复到同名作品"
@@ -3049,7 +3235,7 @@ def api_list_chapter_backups():
         for p in sorted(CHAPTER_BACKUP_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
             snap = load_chapter_backup(p.name) or {}
             novel = snap.get("novel", "")
-            if not novel:
+            if not novel or snap.get("in_trash"):
                 continue
             if novel not in metadata:
                 novel_path = safe_novel_path(novel)
@@ -4188,17 +4374,18 @@ def api_generate():
     if mode == "original":
         if not data.get("outline"):
             return jsonify({"error": "缺少大纲，请先生成大纲"}), 400
-        n = int(data.get("chapters") or 10)
-        outline_val = data.get("outline")
-        if outline_val:
-            try:
-                ot = json.loads(outline_val) if isinstance(outline_val, str) else outline_val
-                if isinstance(ot, dict) and isinstance(ot.get("chapters"), list) and len(ot["chapters"]) > 0:
-                    outline_len = len(ot["chapters"])
-                    n = min(n, outline_len) if n > 0 else outline_len
-                    data["chapters"] = n
-            except Exception:
-                pass
+        outline, general = _original_outline(data["outline"])
+        if not outline and not general:
+            return jsonify({"error": "章节大纲为空"}), 400
+        try:
+            n = int(data.get("chapters") or len(outline) or 10)
+        except (TypeError, ValueError):
+            return jsonify({"error": "章节数无效"}), 400
+        if outline:
+            n = min(n, len(outline)) if n > 0 else len(outline)
+        if n < 1:
+            return jsonify({"error": "章节数应为正整数"}), 400
+        data["chapters"] = n
         job = new_job("original", n)
     elif mode in ("continuation", "fanfic"):
         n = int(data.get("chapters") or 1)
@@ -4239,13 +4426,14 @@ def api_get_job(job_id):
 
 @app.post("/api/jobs/<job_id>/cancel")
 def api_cancel_job(job_id):
-    """请求取消任务：在章节边界生效，已写出的章节保留。"""
+    """请求停止生成并保留已写出的章节。"""
     job = JOBS.get(job_id)
     if not job:
         return jsonify({"error": "任务不存在"}), 404
-    if job.get("status") not in ("running",):
-        return jsonify({"error": "任务已结束，无法取消"}), 400
-    update_job(job, cancel=True, message="取消请求已发送，将在当前章节完成后停止…")
+    with lock_novel(job.get("novel_name")):
+        if job.get("status") != "running":
+            return jsonify({"error": "任务已结束，无法取消"}), 400
+        update_job(job, cancel=True, message="取消请求已发送，保留已写入的章节")
     return jsonify({"ok": True})
 
 
@@ -4257,16 +4445,23 @@ def api_job_stream(job_id):
         return jsonify({"error": "任务不存在"}), 404
 
     def generate_events():
-        last_len = 0
+        previous, chapter, offset = "", None, 0
         while True:
-            cur_job = JOBS.get(job_id)
+            with JOBS_LOCK:
+                cur_job = dict(JOBS.get(job_id) or {})
             if not cur_job or (cur_job.get("private") and not privacy_token_valid(_request_token())):
                 break
             st = cur_job.get("streaming_text") or ""
-            if len(st) > last_len:
-                chunk = st[last_len:]
-                last_len = len(st)
-                yield f"data: {json.dumps({'type': 'chunk', 'text': chunk, 'step': cur_job.get('step', ''), 'current': cur_job.get('current', 0), 'total': cur_job.get('total', 0)}, ensure_ascii=False)}\n\n"
+            if chapter != cur_job.get("current") or not st.startswith(previous):
+                previous, chapter, offset = "", cur_job.get("current"), 0
+            if st != previous:
+                chunk = st[len(previous):]
+                event = {"type": "chunk", "text": chunk, "offset": offset,
+                         "step": cur_job.get("step", ""), "current": chapter, "total": cur_job.get("total", 0)}
+                previous = st
+                # JS 字符串按 UTF-16 计数，轮询和推送可按同一位置拼接。
+                offset += len(chunk.encode("utf-16-le")) // 2
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
             status = cur_job.get("status")
             if status in ("done", "error", "cancelled"):

@@ -232,6 +232,11 @@
   window.selectStage = function(stageIdx) {
     const idx = parseInt(stageIdx, 10) || 1;
     const changed = idx !== state.currentStageIndex;
+    if (changed && (state.activeJobId || state.runnerStarting)) {
+      syncStageSelector();
+      window.toast?.('当前卷仍在写作，请完成或取消后再切卷');
+      return;
+    }
     state.currentStageIndex = idx;
     if (changed) {
       if (state.eventSource) {
@@ -1179,14 +1184,19 @@
     if (state.lastBeats && state.lastBeats.length) {
       try {
         const novelId = await ensureSpecSynced();
-        await window.api('/api/novel/original/stage/beats', 'POST', {
+        const result = await window.api('/api/novel/original/stage/beats', 'POST', {
           novel_id: novelId,
           stage_index: stIdx,
           action: 'save',
           beats: state.lastBeats,
         });
-        renderStationBeats(state.lastBeats);
-        if (window.toast) window.toast(`已确认并保存第 ${stIdx} 卷章节节拍表`);
+        const saved = result.data?.beats || state.lastBeats;
+        state.beatsByStage[stIdx] = saved;
+        state.lastBeats = saved;
+        saveOgDraft();
+        if (state.currentStageIndex === stIdx) renderStationBeats(saved);
+        const kept = saved.filter(b => b.is_generated).length;
+        window.toast?.(`已保存第 ${stIdx} 卷节拍表` + (kept ? `，保留已生成的 ${kept} 章` : ''));
       } catch (err) {
         if (window.toast) window.toast(`保存节拍失败: ${err.message}`);
       }
@@ -1228,23 +1238,24 @@
     listEl.innerHTML = beats.map((b, idx) => {
       const bt = b.beat_type || 'setup';
       const kind = bt === 'climax' ? 'climax' : (bt === 'transition' ? 'hook' : '');
+      const locked = b.is_generated ? ' disabled' : '';
       const cluesStr = (b.planted_clues && b.planted_clues.length) ? b.planted_clues.join('、') : '';
       return `<div class="og-beat ${kind}" data-beat-idx="${idx}">
         <div class="og-beat-edit-head">
           <div class="og-beat-edit-left">
             <span class="og-beat-no">第 ${idx + 1} 章</span>
-            <select class="og-select-inline og-beat-type-sel" aria-label="章节节拍类型">
+            <select class="og-select-inline og-beat-type-sel"${locked} aria-label="章节节拍类型">
               <option value="setup"${bt === 'setup' ? ' selected' : ''}>普通铺垫</option>
               <option value="climax"${bt === 'climax' ? ' selected' : ''}>阶段高潮</option>
               <option value="transition"${bt === 'transition' ? ' selected' : ''}>破局跳板</option>
             </select>
           </div>
-          <button type="button" class="og-tool" data-beat-act="remove" data-beat-idx="${idx}">移除</button>
+          <button type="button" class="og-tool" data-beat-act="remove" data-beat-idx="${idx}"${locked}>${locked ? '已生成' : '移除'}</button>
         </div>
         <div class="og-beat-edit-fields">
-          <input type="text" class="og-input og-beat-title-inp" placeholder="章节标题" value="${esc(b.title || '')}">
-          <textarea class="og-input og-beat-summary-inp" rows="2" placeholder="本章节拍梗概与核心冲突">${esc(b.summary || '')}</textarea>
-          <input type="text" class="og-input og-beat-clues-inp" placeholder="伏笔（顿号或逗号分隔，可留空）" value="${esc(cluesStr)}">
+          <input type="text" class="og-input og-beat-title-inp"${locked} placeholder="章节标题" value="${esc(b.title || '')}">
+          <textarea class="og-input og-beat-summary-inp"${locked} rows="2" placeholder="本章节拍梗概与核心冲突">${esc(b.summary || '')}</textarea>
+          <input type="text" class="og-input og-beat-clues-inp"${locked} placeholder="伏笔（顿号或逗号分隔，可留空）" value="${esc(cluesStr)}">
         </div>
       </div>`;
     }).join('');
@@ -1348,6 +1359,7 @@
 
     try {
       await window.api('/api/novel/original/stage/control', 'POST', { job_id: jobId, action: act });
+      if (state.activeJobId !== jobId) return;
       if (act === 'pause') {
         state.isStagePaused = true;
         setRunnerControls(true, true);
@@ -1375,13 +1387,60 @@
         if (window.toast) window.toast('已取消本卷写作任务');
       }
     } catch (err) {
+      if (state.activeJobId !== jobId) return;
       setRunnerControls(true, state.isStagePaused);
       if (window.toast) window.toast(`任务控制失败: ${err.message}`);
     }
   };
 
+  function finishStageRun(status, stIdx, detail) {
+    clearTimeout(state.runnerRetry);
+    state.eventSource?.close();
+    state.eventSource = null;
+    state.activeJobId = null;
+    state.isStagePaused = false;
+    saveOgDraft();
+    setRunnerControls(false, false);
+    removeRunnerCaret(getEl('runner_typewriter_content'));
+    const view = getEl('stage_runner_view');
+    if (view) view.style.display = status === 'cancelled' ? 'none' : 'block';
+    if (status === 'awaiting_review') {
+      setRunnerProgress(100, '本卷完成');
+      const box = getEl('box_checkpoint');
+      if (box) box.style.display = 'block';
+      const novel = state.novelId;
+      window.toast?.(`第 ${stIdx} 卷全部章节已生成，正在打开阶段复盘`);
+      clearTimeout(state.reviewTimer);
+      state.reviewTimer = setTimeout(() => {
+        if (!state.activeJobId && !state.runnerStarting && state.currentStageIndex === stIdx &&
+            state.novelId === novel && state.activeStation === 4) window.openCheckpointModal(stIdx);
+      }, 600);
+    } else {
+      const msg = status === 'failed' ? '写作失败：' + (detail || '请检查模型连接并重试') :
+        status === 'cancelled' ? '写作已取消' : '任务记录已失效，请检查目录';
+      setRunnerProgress(null, msg);
+      window.toast?.(msg);
+    }
+  }
+
+  function scheduleRunnerReconnect(jobId, stIdx) {
+    if (!jobId || jobId !== state.activeJobId) return;
+    clearTimeout(state.runnerRetry);
+    const attempt = (state.retryCount || 0) + 1;
+    state.retryCount = attempt;
+    if (attempt > 5) {
+      setRunnerProgress(null, '连接中断，请刷新页面恢复任务');
+      window.toast?.('暂时无法连接，请刷新页面恢复任务');
+      return;
+    }
+    setRunnerProgress(null, '连接已断开，正在重连…');
+    state.runnerRetry = setTimeout(() => {
+      if (state.activeJobId === jobId && !state.eventSource) resumeStageStreamIfActive(jobId, stIdx);
+    }, 600 * 2 ** (attempt - 1));
+  }
+
   function bindRunnerEventSource(streamUrl, stIdx) {
-    const runnerView = getEl('stage_runner_view');
+    const jobId = state.activeJobId;
     const runnerContent = getEl('runner_typewriter_content');
     const runnerTitle = getEl('runner_current_title');
     let runnerChars = 0;
@@ -1391,13 +1450,20 @@
     const es = new EventSource(withToken(streamUrl));
     state.eventSource = es;
 
-    es.addEventListener('init', (e) => {
+    const listen = (type, handler) => {
+      if (es) es.addEventListener(type, event => {
+        if (state.eventSource !== es || state.activeJobId !== jobId) return;
+        if (type !== 'error') state.retryCount = 0;
+        handler(event);
+      });
+    };
+    listen('init', (e) => {
       const d = unwrapSseData(e);
       if (d && d.total_chapters) state.runnerTotalChapters = Number(d.total_chapters) || 0;
       setRunnerProgress(10, '节拍就绪');
     });
 
-    es.addEventListener('chapter_start', (e) => {
+    listen('chapter_start', (e) => {
       const d = unwrapSseData(e);
       const chOff = Number(d.chapter_offset || d.global_chapter_idx || 1);
       const total = state.runnerTotalChapters || Math.max(chOff, 1);
@@ -1413,7 +1479,7 @@
       }
     });
 
-    es.addEventListener('token', (e) => {
+    listen('token', (e) => {
       const d = unwrapSseData(e);
       if (runnerContent && d.token !== undefined) {
         const tokStr = String(d.token);
@@ -1424,7 +1490,7 @@
       }
     });
 
-    es.addEventListener('status_change', (e) => {
+    listen('status_change', (e) => {
       const d = unwrapSseData(e);
       if (d.status === 'paused') {
         state.isStagePaused = true;
@@ -1439,38 +1505,17 @@
       }
     });
 
-    es.addEventListener('cancelled', () => {
-      es.close();
-      state.eventSource = null;
-      state.activeJobId = null;
-      state.isStagePaused = false;
-      saveOgDraft();
-      setRunnerControls(false, false);
-      removeRunnerCaret(runnerContent);
-      if (runnerView) runnerView.style.display = 'none';
-    });
-
-    es.addEventListener('stage_complete', () => {
-      es.close();
-      state.eventSource = null;
-      state.activeJobId = null;
-      saveOgDraft();
-      setRunnerControls(false, false);
-      removeRunnerCaret(runnerContent);
-      setRunnerProgress(100, '本卷完成');
-      const box = getEl('box_checkpoint');
-      if (box) box.style.display = 'block';
-      if (window.toast) window.toast(`第 ${stIdx} 卷全部章节已生成，正在打开阶段复盘`);
-      setTimeout(() => window.openCheckpointModal(stIdx), 600);
-    });
-
-    es.addEventListener('error', () => {
+    listen('cancelled', () => finishStageRun('cancelled', stIdx));
+    listen('stage_complete', () => finishStageRun('awaiting_review', stIdx));
+    listen('error', e => {
+      if (e?.data) {
+        const detail = unwrapSseData(e);
+        return finishStageRun('failed', stIdx, detail.error || detail.message);
+      }
       es.close();
       state.eventSource = null;
       removeRunnerCaret(runnerContent);
-      if (!state.activeJobId) return;
-      setRunnerProgress(null, '连接已断开（可继续控停）');
-      if (window.toast) window.toast('实时流连接已断开，或任务已结束');
+      scheduleRunnerReconnect(jobId, stIdx);
     });
   }
 
@@ -1478,15 +1523,15 @@
     if (!jobId) return;
     try {
       const res = await window.api(`/api/novel/original/stage/status/${encodeURIComponent(jobId)}`);
+      if (state.activeJobId !== jobId) return;
       const info = res && res.data;
-      if (!info || !info.is_active) {
-        if (state.activeJobId === jobId) {
-          state.activeJobId = null;
-          saveOgDraft();
-        }
+      if (!info) return scheduleRunnerReconnect(jobId, fallbackStage);
+      const stIdx = parseInt(info.stage_index || fallbackStage || state.currentStageIndex || '1', 10) || 1;
+      if (!info.is_active) {
+        window.goToStep(4, stIdx);
+        finishStageRun(info.status, stIdx);
         return;
       }
-      const stIdx = parseInt(info.stage_index || fallbackStage || state.currentStageIndex || '1', 10) || 1;
       state.activeJobId = jobId;
       state.currentStageIndex = stIdx;
       state.isStagePaused = (info.status === 'paused');
@@ -1508,14 +1553,16 @@
       }
       bindRunnerEventSource(`/api/novel/original/stage/stream/${encodeURIComponent(jobId)}`, stIdx);
     } catch (err) {
-      if (state.activeJobId === jobId) {
-        state.activeJobId = null;
-        saveOgDraft();
-      }
+      scheduleRunnerReconnect(jobId, fallbackStage);
     }
   }
 
   window.startStageExecution = async function(stageIndex) {
+    if (state.activeJobId || state.runnerStarting) return window.toast?.('本卷写作任务尚未结束');
+    state.runnerStarting = true;
+    state.retryCount = 0;
+    clearTimeout(state.reviewTimer);
+    state.checkpoint = null;
     const stIdx = parseInt(stageIndex || state.currentStageIndex || '1', 10) || 1;
     state.currentStageIndex = stIdx;
     state.isStagePaused = false;
@@ -1556,6 +1603,9 @@
       setRunnerProgress(0, '启动失败');
       if (runnerContent) runnerContent.innerHTML = `<p class="og-note" style="color:var(--og-seal)">启动失败：${esc(err.message)}</p>`;
       if (window.toast) window.toast(`启动失败: ${err.message}`);
+      if (state.activeJobId) scheduleRunnerReconnect(state.activeJobId, stIdx);
+    } finally {
+      state.runnerStarting = false;
     }
   };
 
@@ -1565,6 +1615,9 @@
   window.openCheckpointModal = async function(stageIndex) {
     const stIdx = parseInt(stageIndex || state.currentStageIndex || '1', 10) || 1;
     state.checkpointStageIndex = stIdx;
+    const checkpoint = { stage: stIdx };
+    state.checkpoint = checkpoint;
+    setElText('chk_adv', '正在评估…');
     const modal = getEl('checkpoint_modal');
     if (modal) modal.style.display = 'flex';
 
@@ -1579,23 +1632,24 @@
         action: 'evaluate',
         provider_id: currentProviderId(),
       });
+      if (state.checkpoint !== checkpoint) return;
       const rep = res.data || {};
+      checkpoint.novelId = novelId;
+      checkpoint.advice = rep.suggested_next_stage_adjustments;
       if (reportEl) {
         const adj = rep.suggested_next_stage_adjustments;
         const adjText = (adj && typeof adj === 'object') ? Object.values(adj).filter(Boolean).join('；') : (adj || '暂无修订建议');
         reportEl.innerHTML = `
-          <div class="og-stats" style="margin-top:0"><div><strong>${esc(rep.goal_achievement_pct || 90)}%</strong>阶段目标达成度</div></div>
+          <div class="og-stats" style="margin-top:0"><div><strong>${rep.goal_achievement_pct == null ? "未提供" : esc(rep.goal_achievement_pct) + "%"}</strong>阶段目标达成度</div></div>
           <div class="og-check-cols" style="grid-template-columns:1fr">
-            <div class="og-check-col"><b>与原锚点的偏差</b><p>${esc(rep.deviation_summary || '各章节严格承接原案。')}</p></div>
-            <div class="og-check-col"><b>人物实际成长</b><p>${esc(rep.character_growth_notes || '主角顺利觉醒。')}</p></div>
+            <div class="og-check-col"><b>与原锚点的偏差</b><p>${esc(rep.deviation_summary || '未提供偏差说明')}</p></div>
+            <div class="og-check-col"><b>人物实际成长</b><p>${esc(rep.character_growth_notes || '未提供人物成长说明')}</p></div>
             <div class="og-check-col is-advice"><b>对后续分卷的修订建议</b><p>${esc(adjText)}</p></div>
           </div>`;
       }
-      setElText('chk_dev', rep.deviation_summary || '各章节严格承接原案。');
+      setElText('chk_dev', rep.deviation_summary || '未提供偏差说明');
       const adj = rep.suggested_next_stage_adjustments;
-      if (adj) {
-        setElText('chk_adv', typeof adj === 'object' ? Object.values(adj).filter(Boolean).join('；') : String(adj));
-      }
+      setElText('chk_adv', (adj && typeof adj === 'object' ? Object.values(adj).filter(Boolean).join('；') : adj) || '暂无修订建议');
     } catch (err) {
       if (reportEl) reportEl.innerHTML = `<div class="og-empty" style="color:var(--og-seal)">复盘失败：${esc(err.message)}。可稍后重试。</div>`;
     }
@@ -1608,20 +1662,35 @@
 
   window.acceptCheckpointWriteback = async function(stageIndex) {
     const stIdx = parseInt(stageIndex || state.checkpointStageIndex || state.currentStageIndex || '1', 10) || 1;
+    const check = state.checkpoint;
+    const adj = check?.advice;
+    const stages = collectSpecFromForm().stages;
+    const nextIdx = stIdx + 1;
+    const next = stages.find(s => s.stage_index === nextIdx);
+    if (!next) return window.toast?.('没有下一卷，未回写');
+    if (!adj || check.stage !== stIdx || check.novelId !== resolveNovelId('current_novel')) {
+      return window.toast?.('请先复盘当前作品和分卷');
+    }
+    const values = [adj.recommended_stage_goal || adj.advice, adj.recommended_main_obstacle,
+      adj.recommended_climax_hook, adj.recommended_transition];
+    const fields = ['stage_goal', 'main_obstacle', 'climax_hook', 'transition_springboard'];
+    if (!values.some(v => typeof v === 'string' && v.trim())) return window.toast?.('没有可回写的锚点建议');
+    fields.forEach((field, i) => {
+      if (typeof values[i] === 'string' && values[i].trim()) next.anchors[field] = values[i].trim();
+    });
     try {
       const novelId = await ensureSpecSynced();
-      const res = await window.api('/api/novel/original/stage/checkpoint', 'POST', {
+      await window.api('/api/novel/original/stage/checkpoint', 'POST', {
         novel_id: novelId,
         stage_index: stIdx,
         action: 'accept_and_writeback',
-        spec_modifications: {},
+        spec_modifications: { stages },
       });
+      if (state.checkpoint !== check || state.novelId !== novelId) return;
+      fields.forEach((field, i) => setElText(`st${nextIdx}_a${i + 1}`, next.anchors[field]));
+      state.checkpoint = null;
       window.closeCheckpointModal();
-      const nextIdx = (res.data && res.data.next_stage_index) ? parseInt(res.data.next_stage_index, 10) : (stIdx + 1);
-      const stages = getFormStages();
-      if (stages.some(s => s.stage_index === nextIdx)) {
-        window.selectStage(nextIdx);
-      }
+      window.selectStage(nextIdx);
       if (window.toast) window.toast(`已采纳第 ${stIdx} 卷建议并切换至第 ${nextIdx} 卷`);
       window.goToStep(4);
     } catch (err) {

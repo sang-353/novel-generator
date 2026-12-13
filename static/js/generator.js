@@ -317,7 +317,10 @@ async function runVariantsFlow(payload) {
 
   try {
     const res = await api('/api/generate-variants', 'POST', {
-      novel_name: payload.novel_name || payload.source_title,
+      novel_name: payload.novel_name || (payload.source_text?.trim() ? undefined : payload.source_title),
+      source_title: payload.source_title,
+      source_text: payload.source_text,
+      style_profile: payload.style_profile,
       instruction: payload.instruction || payload.extra || '顺应情节推进下章',
       provider_id: payload.provider_id
     });
@@ -341,15 +344,15 @@ async function runVariantsFlow(payload) {
     cardsBox.querySelectorAll('.variant-card').forEach((card, idx) => {
       const v = variants[idx];
       const chooseBtn = card.querySelector('.variant-select-btn');
-      chooseBtn.onclick = async (e) => {
+      if (chooseBtn) chooseBtn.onclick = async (e) => {
         e.stopPropagation();
         chooseBtn.disabled = true;
         chooseBtn.textContent = '启动生成中…';
         const addInst = `【采纳剧情走向】：${v.title}。${v.preview}`;
-        payload.instruction = (payload.instruction ? payload.instruction + '\n\n' : '') + addInst;
+        const new_instruction = [payload.new_instruction || payload.instruction, addInst].filter(Boolean).join('\n\n');
         wrap.style.display = 'none';
         try {
-          const d = await api('/api/generate', 'POST', payload);
+          const d = await api('/api/generate', 'POST', { ...payload, new_instruction });
           startPolling('ct', d.job_id, 'ct_progress_card', payload.source_title || '未命名续写', 'round');
         } catch (err) {
           toast(err.message);
@@ -481,7 +484,7 @@ function startPolling(prefix, jobId, cardId, defaultTitle, doneAction = null) {
         const d = JSON.parse(e.data);
         if (d.type === 'chunk' && d.text) {
           if (streamBody) {
-            streamBody.textContent += d.text;
+            streamBody.textContent = streamBody.textContent.slice(0, d.offset ?? streamBody.textContent.length) + d.text;
             streamBody.scrollTop = streamBody.scrollHeight;
             if (streamWords) streamWords.textContent = '已输出 ' + streamBody.textContent.replace(/\s/g, '').length + ' 字';
           }
@@ -508,7 +511,7 @@ function startPolling(prefix, jobId, cardId, defaultTitle, doneAction = null) {
   if (cancelBtn) {
     cancelBtn.style.display = 'inline-block';
     cancelBtn.onclick = async () => {
-      try { await api('/api/jobs/' + jobId + '/cancel', 'POST'); toast('已发送取消请求，将在当前章节完成后停止…'); }
+      try { await api('/api/jobs/' + jobId + '/cancel', 'POST'); toast('已发送取消请求，已写入的章节会保留'); }
       catch (e) { toast(e.message); }
     };
   }
@@ -523,7 +526,7 @@ function startPolling(prefix, jobId, cardId, defaultTitle, doneAction = null) {
       $(prefix + '_progress_msg').textContent = j.message || '';
 
       // 兜底更新流式输出（防止个别环境下 SSE 阻断）
-      if (streamBody && j.streaming_text && (!streamBody.textContent || streamBody.textContent.length < j.streaming_text.length)) {
+      if (streamBody && j.streaming_text && streamBody.textContent !== j.streaming_text) {
         streamBody.textContent = j.streaming_text;
         streamBody.scrollTop = streamBody.scrollHeight;
         if (streamWords) streamWords.textContent = '已输出 ' + streamBody.textContent.replace(/\s/g, '').length + ' 字';
@@ -844,7 +847,7 @@ async function startRoundJob(extraInstruction = null) {
     roundJobId = jobId;
     cancelBtn.style.display = 'inline-block';
     cancelBtn.onclick = async () => {
-      try { await api('/api/jobs/' + roundJobId + '/cancel', 'POST'); toast('已发送取消请求，将在当前章节完成后停止…'); }
+      try { await api('/api/jobs/' + roundJobId + '/cancel', 'POST'); toast('已发送取消请求，已写入的章节会保留'); }
       catch (e) { toast(e.message); }
     };
 
@@ -856,7 +859,7 @@ async function startRoundJob(extraInstruction = null) {
           const d = JSON.parse(e.data);
           if (d.type === 'chunk' && d.text) {
             if (streamBody) {
-              streamBody.textContent += d.text;
+              streamBody.textContent = streamBody.textContent.slice(0, d.offset ?? streamBody.textContent.length) + d.text;
               streamBody.scrollTop = streamBody.scrollHeight;
               if (streamWords) streamWords.textContent = '已输出 ' + streamBody.textContent.replace(/\s/g, '').length + ' 字';
             }
@@ -880,7 +883,7 @@ async function startRoundJob(extraInstruction = null) {
         setBar('rm_bar', pct);
         $('rm_progress_text').textContent = j.step + (j.current && j.total ? `（${j.current}/${j.total}）` : '');
 
-        if (streamBody && j.streaming_text && (!streamBody.textContent || streamBody.textContent.length < j.streaming_text.length)) {
+        if (streamBody && j.streaming_text && streamBody.textContent !== j.streaming_text) {
           streamBody.textContent = j.streaming_text;
           streamBody.scrollTop = streamBody.scrollHeight;
           if (streamWords) streamWords.textContent = '已输出 ' + streamBody.textContent.replace(/\s/g, '').length + ' 字';
@@ -894,7 +897,7 @@ async function startRoundJob(extraInstruction = null) {
           cancelBtn.style.display = 'none';
           $('rm_progress_text').textContent = '完成';
           toast('完成');
-          setTimeout(() => { closeRoundModal(); if (readerData && readerData.name === roundNovelName) openReader(roundNovelName); }, 600);
+          setTimeout(() => { closeRoundModal(); if (readerData && readerData.name === roundNovelName) openReader(roundNovelName, readerIdx, { reload: true }); }, 600);
         } else if (j.status === 'error') {
           clearInterval(roundTimer); roundTimer = null;
           if (roundEs) { roundEs.close(); roundEs = null; }

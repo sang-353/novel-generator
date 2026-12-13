@@ -1083,7 +1083,11 @@ document.addEventListener('keydown', e => {
       payload.mode = meta.type === 'original' ? 'original' : meta.type;
       const r = await api('/api/generate', 'POST', payload);
       const prefix = meta.type === 'original' ? 'og' : 'ct';
-      startPolling(prefix, r.job_id, prefix + '_progress_card', meta.title, meta.type === 'original' ? null : 'round');
+      if (prefix === 'og') {
+        const wrap = $('ast_stream_wrap');
+        if (wrap) wrap.style.display = 'block';
+        subscribeAstStream(r.job_id);
+      } else startPolling(prefix, r.job_id, prefix + '_progress_card', meta.title, 'round');
       closeReaderPanels();
       toast('已从断点继续生成');
     } catch (e) { toast(e.message); }
@@ -1812,8 +1816,7 @@ function initStudioPanels() {
   const doVariants = async () => {
     if (!readerData) return;
     const instruction = $('ast_ct_instruction') ? $('ast_ct_instruction').value.trim() : '';
-    const ch = readerData.chapters && readerData.chapters[readerIdx];
-    const prevText = (ch && ch.content) ? ch.content.slice(-2000) : '';
+    const book = readerData;
 
     if (triggerVarBtn) {
       triggerVarBtn.disabled = true;
@@ -1824,28 +1827,32 @@ function initStudioPanels() {
 
     try {
       const res = await api('/api/generate-variants', 'POST', {
-        title: readerData.name,
-        context: prevText,
+        novel_name: book.name,
         instruction: instruction,
         provider_id: $('ast_ct_provider') ? $('ast_ct_provider').value : undefined
       });
-      if (res && res.variants && res.variants.length) {
+      if (readerData !== book) return;
+      if (Array.isArray(res?.variants) && res.variants.length) {
         if (variantsCards) {
           variantsCards.innerHTML = '';
           res.variants.forEach((v, vIdx) => {
+            if (!v || typeof v !== 'object') return;
+            const label = v.title || v.label || '剧情分支';
+            const sample = [v.synopsis, v.preview || v.content || v.sample].filter(Boolean).join('\n');
             const card = document.createElement('div');
             card.className = 'variant-card';
             card.innerHTML = `
               <div class="variant-head" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
                 <span class="variant-tag" style="font-weight:700;color:var(--accent);">走向 ${vIdx === 0 ? 'A' : 'B'}</span>
-                <span class="variant-label" style="font-size:12px;font-weight:600;">${escapeHtml(v.label || '剧情分支')}</span>
+                <span class="variant-label" style="font-size:12px;font-weight:600;">${escapeHtml(label)}</span>
               </div>
-              <div class="variant-body" style="font-size:12px;line-height:1.5;color:var(--ink);margin-bottom:8px;">${escapeHtml(v.content || v.sample || '')}</div>
+              <div class="variant-body" style="font-size:12px;line-height:1.5;color:var(--ink);margin-bottom:8px;">${escapeHtml(sample)}</div>
               <button type="button" class="primary mini-btn variant-choose-btn" style="width:100%;">选用此走向继续写作</button>
             `;
-            card.querySelector('.variant-choose-btn').onclick = () => {
+            const choose = card.querySelector('.variant-choose-btn');
+            if (choose) choose.onclick = () => {
               if ($('ast_ct_instruction')) {
-                $('ast_ct_instruction').value = (instruction ? instruction + '\n' : '') + `【选用剧情走向】：${v.label}。${v.content || v.sample || ''}`;
+                $('ast_ct_instruction').value = (instruction ? instruction + '\n' : '') + `【选用剧情走向】：${label}。${sample}`;
               }
               variantsCards.querySelectorAll('.variant-card').forEach(c => c.classList.remove('selected'));
               card.classList.add('selected');
@@ -2136,7 +2143,7 @@ async function triggerQuickContinue() {
   const payload = {
     mode: 'continuation',
     novel_name: readerData.name,
-    instruction: instruction,
+    new_instruction: instruction,
     chapters: chaptersCount,
     per_chapter_words: perWords,
     provider_id: providerId
@@ -2145,6 +2152,7 @@ async function triggerQuickContinue() {
   try {
     const res = await api('/api/generate', 'POST', payload);
     if (res && res.job_id) {
+      if (readerData?.name !== payload.novel_name) return;
       toast('⚡ 续写任务已在后台启动！');
       const streamWrap = $('ast_stream_wrap');
       if (streamWrap) streamWrap.style.display = 'block';
@@ -2167,34 +2175,55 @@ function subscribeAstStream(jobId) {
 
   const d = readerData;
   const es = new EventSource(withToken('/api/jobs/' + jobId + '/stream'));
-  let totalChars = 0;
-
-  es.onmessage = (event) => {
-    if (readerData !== d) { es.close(); return; }
-    try {
-      const data = JSON.parse(event.data);
-      if (data.type === 'chunk' && data.chunk) {
-        if (streamBody) {
-          streamBody.textContent += data.chunk;
-          streamBody.scrollTop = streamBody.scrollHeight;
-        }
-        totalChars += data.chunk.length;
-        if (wordsEl) wordsEl.textContent = `${totalChars} 字`;
-      } else if (data.type === 'chapter_start') {
-        if (streamCh) streamCh.textContent = `正在创作：${data.title || ''}`;
-      } else if (data.type === 'done') {
-        es.close();
-        toast('🎉 续写任务创作完成！已添加至目录。');
-        openReader(readerData.name, readerIdx);
-      } else if (data.type === 'error') {
-        es.close();
-        toast('续写任务出错：' + (data.error || '未知错误'));
-      }
-    } catch (e) {}
+  if (streamBody) streamBody.textContent = '';
+  if (wordsEl) wordsEl.textContent = '';
+  if (streamCh) streamCh.textContent = '等待生成…';
+  let finished = false;
+  const active = () => !finished && readerData === d && readerActive();
+  const render = (text, step) => {
+    if (streamCh && step) streamCh.textContent = step;
+    if (streamBody) {
+      streamBody.textContent = text;
+      streamBody.scrollTop = streamBody.scrollHeight;
+    }
+    if (wordsEl) wordsEl.textContent = text.length + ' 字';
   };
-  es.onerror = () => {
+  const finish = data => {
     es.close();
+    if (!active()) return;
+    finished = true;
+    const msg = data.status === 'done' ? '续写完成' : data.status === 'cancelled' ?
+      '续写已取消' : '续写失败：' + (data.message || data.error || '未知错误');
+    if (streamCh) streamCh.textContent = msg;
+    toast(msg);
+    if (data.status === 'done' && !isEditingChapter) openReader(d.name, readerIdx, { reload: true });
   };
+  es.onmessage = event => {
+    if (!active()) { es.close(); return; }
+    const data = JSON.parse(event.data);
+    if (data.type === 'chunk') {
+      const prev = streamBody?.textContent || '';
+      render(prev.slice(0, data.offset ?? prev.length) + (data.text || data.chunk || ''), data.step);
+    } else if (data.type === 'done' || data.type === 'error') finish(data);
+  };
+  let failures = 0;
+  const poll = async () => {
+    if (!active()) return;
+    try {
+      const j = await api('/api/jobs/' + jobId);
+      if (!active()) return;
+      failures = 0;
+      render(j.streaming_text || '', j.step);
+      if (j.status !== 'running') return finish(j);
+    } catch (e) {
+      if (++failures >= 3) {
+        if (active()) toast('无法获取续写进度，请刷新查看');
+        return;
+      }
+    }
+    setTimeout(poll, 1500);
+  };
+  es.onerror = () => { es.close(); poll(); };
 }
 
 document.addEventListener('keydown', (e) => {

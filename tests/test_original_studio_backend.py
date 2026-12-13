@@ -371,3 +371,168 @@ def test_stage_runner_preserves_generated_beats_and_story_state(client):
     assert "第二章完成" in rt["story_state"]["rolling_summary"]
     assert "陆承舟" in rt["story_state"]["characters_ledger"]
     assert len(rt["story_state"]["clues_ledger"]) == 2
+
+
+def test_runner_full_queue_keeps_terminal_without_blocking(client):
+    import threading
+    from original_studio.engine import StageRunner
+    runner = StageRunner("FullQueue", 1)
+    for i in range(runner.event_queue.maxsize):
+        runner.emit("token", {"token": "a"})
+    worker = threading.Thread(target=runner.emit, args=("stage_complete", {}), daemon=True)
+    worker.start()
+    worker.join(timeout=1)
+    try:
+        assert not worker.is_alive()
+    finally:
+        runner.event_queue.get_nowait()
+        worker.join(timeout=1)
+    assert "stage_complete" in [kind for kind, _ in runner.event_queue.queue]
+
+
+def test_runner_busy_and_start_failure_do_not_leak(client):
+    import app as backend
+    from original_studio import engine
+    assert backend.acquire_book("BusyRunner", "owner")
+    try:
+        with pytest.raises(RuntimeError):
+            engine.start_stage_generation("BusyRunner", 1)
+        assert backend.book_busy("BusyRunner")
+        assert not any(r.novel_id == "BusyRunner" for r in engine.ACTIVE_RUNNERS.values())
+    finally:
+        backend.release_book("BusyRunner", "owner")
+    with patch.object(engine.StageRunner, "start", side_effect=RuntimeError("no thread")):
+        with pytest.raises(RuntimeError):
+            engine.start_stage_generation("NoThread", 1)
+    assert not backend.book_busy("NoThread")
+    assert not any(r.novel_id == "NoThread" for r in engine.ACTIVE_RUNNERS.values())
+
+
+def test_stage_switch_and_interrupted_commit(client):
+    import app as backend
+    from original_studio import engine
+    name = "VolumeProbe"
+    spec = _sample_valid_spec()
+    spec["stages"].append({**spec["stages"][0], "stage_index": 2, "title": "V2"})
+    save_novel_spec(name, spec)
+    for stage in (2, 1):
+        response = client.post("/api/novel/original/stage/beats", json={
+            "novel_id": name, "stage_index": stage, "action": "save",
+            "beats": [{"title": f"beat-{stage}", "chapter_offset": 1}],
+        })
+        assert response.status_code == 200
+    failed = False
+
+    def fail_once(novel_id, runtime):
+        nonlocal failed
+        if not failed and get_markdown_path(name).exists() and backend.parse_novel(get_markdown_path(name))[1]:
+            failed = True
+            raise OSError("interrupted after chapter commit")
+        return save_novel_runtime(novel_id, runtime)
+
+    with patch.object(engine, "generate_text", return_value="generated") as generate, \
+         patch.object(engine, "chat", return_value=('{"summary_delta":"ok"}', "stop")), \
+         patch.object(engine, "save_novel_runtime", side_effect=fail_once):
+        engine.StageRunner(name, 2)._run()
+        assert failed and load_novel_runtime(name)["status"] == "failed"
+        engine.StageRunner(name, 2)._run()
+        chapters = backend.parse_novel(get_markdown_path(name))[1]
+        assert [(c["title"], c["volume"]) for c in chapters] == [("beat-2", "V2")]
+        assert generate.call_count == 1
+        assert load_novel_runtime(name)["current_stage_beats"][0]["is_generated"]
+        engine.StageRunner(name, 1)._run()
+        assert [c["title"] for c in backend.parse_novel(get_markdown_path(name))[1]] == ["beat-2", "beat-1"]
+
+
+def test_cancel_during_last_stage_chapter(client):
+    import app as backend
+    from original_studio import engine
+    name = "CancelLast"
+    save_novel_spec(name, _sample_valid_spec())
+    save_novel_runtime(name, dict(default_runtime(), current_stage_beats=[{"title": "A"}]))
+    runner = engine.StageRunner(name, 1)
+
+    def cancel(*args, **kwargs):
+        runner.cancel()
+        return "must not commit"
+
+    with patch.object(engine, "generate_text", side_effect=cancel), patch.object(engine, "chat", return_value=("{}", "stop")):
+        runner._run()
+    assert backend.parse_novel(get_markdown_path(name))[1] == []
+    assert load_novel_runtime(name)["status"] == "idle"
+    assert not backend.book_busy(name)
+
+
+@pytest.mark.parametrize("mode", ["rewrite", "continuation"])
+def test_cancel_before_book_commit(client, mode):
+    import app as backend
+    name = "CancelBook"
+    path = get_markdown_path(name)
+    backend.write_novel(path, {"style_profile": {"test": True}}, [{"title": "A", "content": "old"}])
+    job = backend.new_job(mode, 1, name)
+
+    def cancel(*args, **kwargs):
+        assert client.post(f"/api/jobs/{job['id']}/cancel").status_code == 200
+        return "new"
+
+    with patch.object(backend, "generate_text", side_effect=cancel):
+        backend.run_job_safe(job, {"mode": mode, "novel_name": name, "chapter_index": 0})
+    assert job["status"] == "cancelled"
+    assert [c["content"] for c in backend.parse_novel(path)[1]] == ["old"]
+
+
+def test_stream_cancel_propagates_and_closes(client):
+    import app as backend
+    with patch("app.requests.post") as post:
+        response = post.return_value
+        response.status_code = 200
+        response.iter_lines.return_value = [b'data: {"choices":[{"delta":{"content":"x"}}]}']
+        def abort(token):
+            raise backend.JobCancelledError()
+        with pytest.raises(backend.JobCancelledError):
+            backend.chat([], provider=dict(backend.DEFAULT_PROVIDER, api_key="mock"), stream=True, on_chunk=abort)
+        response.close.assert_called_once()
+
+
+def test_checkpoint_requires_changes_and_preserves_next_beats(client):
+    from original_studio.engine import save_stage_beats
+    name = "checkpoint_patch"
+    spec = _sample_valid_spec()
+    spec["stages"].append(dict(spec["stages"][0], stage_index=2, title="second"))
+    save_novel_spec(name, spec)
+    save_stage_beats(name, 2, [{"title": "reserved"}])
+    save_stage_beats(name, 1, [{"title": "current"}])
+    payload = {"novel_id": name, "stage_index": 1, "action": "accept_and_writeback"}
+    url = "/api/novel/original/stage/checkpoint"
+    assert client.post(url, json=payload).status_code == 400
+    assert load_novel_runtime(name)["current_stage_index"] == 1
+    spec["stages"][1]["anchors"] = {"stage_goal": "adjusted"}
+    payload["spec_modifications"] = {"stages": spec["stages"]}
+    assert client.post(url, json=payload).status_code == 200
+    assert load_novel_spec(name)["stages"][1]["anchors"]["stage_goal"] == "adjusted"
+    assert load_novel_runtime(name)["current_stage_beats"][0]["title"] == "reserved"
+
+
+def test_late_stream_replays_terminal_status(client):
+    from original_studio import engine
+    with patch.dict(engine._STAGE_RESULTS, {"late": {"job_id": "late", "novel_id": "late",
+                    "status": "awaiting_review", "stage_index": 1, "is_active": False}}):
+        res = client.get("/api/novel/original/stage/stream/late")
+        assert res.status_code == 200
+        assert "event: stage_complete" in res.get_data(as_text=True)
+
+
+def test_replan_preserves_finished_beat(client):
+    name = "plan-probe"
+    save_novel_runtime(name, {"current_stage_index": 1, "current_stage_beats": [
+        {"title": "done", "is_generated": True, "global_chapter_idx": 7, "summary": "locked"},
+        {"title": "before"},
+    ]})
+    result = client.post("/api/novel/original/stage/beats", json={
+        "novel_id": name, "stage_index": 1, "action": "save",
+        "beats": [{"title": "changed"}, {"title": "after", "is_generated": True}]})
+    assert result.status_code == 200
+    saved = load_novel_runtime(name)["current_stage_beats"]
+    assert result.get_json()["data"]["beats"] == saved
+    assert [(b["title"], b["is_generated"]) for b in saved] == [("done", True), ("after", False)]
+    assert saved[0]["global_chapter_idx"] == 7 and saved[0]["summary"] == "locked"

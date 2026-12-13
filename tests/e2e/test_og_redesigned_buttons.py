@@ -874,3 +874,76 @@ def test_og_choose_trope_updates_story_core(page, live_server):
 
 
 
+
+
+def test_checkpoint_zero_and_actual_anchors(page, live_server):
+    page.goto(live_server)
+    page.wait_for_selector("#view-original.active")
+    page.evaluate("""() => {
+      window.actions = [];
+      window.api = async (url, method, body) => {
+        if (body?.action === 'evaluate') return { data: { goal_achievement_pct: 0,
+          suggested_next_stage_adjustments: { recommended_stage_goal: 'goal2',
+          recommended_main_obstacle: 'obstacle2', recommended_climax_hook: 'hook2',
+          recommended_transition: 'transition2' } } };
+        if (body?.action === 'accept_and_writeback') actions.push(body);
+        return { data: { next_stage_index: 2 } };
+      };
+      return openCheckpointModal(1);
+    }""")
+    assert page.locator("#checkpoint_report_body strong").text_content() == "0%"
+    page.evaluate("acceptCheckpointWriteback()")
+    next_vol = page.evaluate("actions[0].spec_modifications.stages[1]")
+    assert next_vol["anchors"] == {"stage_goal": "goal2", "main_obstacle": "obstacle2",
+                                   "climax_hook": "hook2", "transition_springboard": "transition2"}
+    assert page.locator("#st2_a4").text_content() == "transition2"
+    page.evaluate("openCheckpointModal(2)")
+    page.evaluate("acceptCheckpointWriteback()")
+    assert page.evaluate("actions.length") == 1
+
+
+def _start_disconnected_stage(page, live_server):
+    page.goto(live_server)
+    page.wait_for_selector("#view-original.active")
+    page.evaluate("""async () => {
+      window.goToStep(4, 1);
+      window.hits = 0;
+      window.sources = [];
+      window.EventSource = class {
+        constructor() { this.handlers = {}; sources.push(this) }
+        addEventListener(type, fn) { this.handlers[type] = fn }
+        close() { this.closed = true }
+      };
+      window.api = async url => {
+        if (url.endsWith('/start')) return {data:{job_id:'retry1',stream_url:'/stream'}};
+        if (url.includes('/status/')) {
+          if (++hits === 1) throw Error('offline');
+          return {data:{job_id:'retry1',stage_index:1,is_active:true,status:'writing'}};
+        }
+        return {data:{}};
+      };
+      await startStageExecution(1);
+    }""")
+
+
+def test_running_stage_switch_keeps_control(page, live_server):
+    _start_disconnected_stage(page, live_server)
+    page.select_option("#st4_stage_sel", "2")
+    assert page.locator("#st4_stage_sel").input_value() == "1"
+    assert page.evaluate("!sources[0].closed")
+    page.evaluate("sources[0].handlers.error({data:JSON.stringify({data:{error:'stop'}})})")
+    assert page.evaluate("JSON.parse(localStorage.novel_og_studio_draft_v2).activeJobId") is None
+    expect(page.locator("#runner_progress_text")).to_contain_text("失败")
+    page.select_option("#st4_stage_sel", "2")
+    assert page.locator("#st4_stage_sel").input_value() == "2"
+
+
+def test_stage_disconnect_retries_and_finishes(page, live_server):
+    _start_disconnected_stage(page, live_server)
+    page.evaluate("sources[0].handlers.error({})")
+    page.wait_for_function("sources.length === 2", timeout=6500)
+    page.evaluate("sources[0].handlers.cancelled({})")
+    assert page.evaluate("JSON.parse(localStorage.novel_og_studio_draft_v2).activeJobId") == "retry1"
+    page.evaluate("sources[1].handlers.stage_complete({})")
+    expect(page.locator("#box_checkpoint")).to_be_visible()
+    assert page.evaluate("JSON.parse(localStorage.novel_og_studio_draft_v2).activeJobId") is None

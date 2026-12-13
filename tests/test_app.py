@@ -848,3 +848,109 @@ def test_broken_frontmatter_blocks_write(isolate_test_data_dirs):
     response = backend.app.test_client().post("/api/novels/damaged/chapter/0", json={"content": "new"})
     assert response.status_code == 409
     assert path.read_bytes() == before
+
+
+def test_book_bundle_rename_trash_and_restore(isolate_test_data_dirs):
+    import app as backend
+    root = backend.NOVELS_DIR
+    client = backend.app.test_client()
+    write_novel(root / "Old.md", {"id": "Old", "title": "Old", "spec_ref": "Old.spec.json",
+                                 "runtime_ref": "Old.runtime.json"}, [{"title": "A", "content": "one"}])
+    for suffix in (".spec.json", ".runtime.json", ".bible.json"):
+        (root / ("Old" + suffix)).write_text('{"meta":{"title":"Old"}}', encoding="utf-8")
+    assert client.post("/api/novels/Old/chapter/0", json={"content": "two"}).status_code == 200
+    assert client.post("/api/novels/Old/rename", json={"title": "New"}).status_code == 200
+    assert not list(root.glob("Old.*"))
+    assert json.loads((root / "New.spec.json").read_text(encoding="utf-8"))["meta"]["title"] == "New"
+    assert len(client.get("/api/novels/New/chapters/0/history").json["snapshots"]) == 1
+    assert client.delete("/api/novels/New").status_code == 200
+    assert not list(root.glob("New.*"))
+    write_novel(root / "New.md", {}, [])
+    restored = client.post("/api/trash/New/restore").json["name"]
+    assert restored != "New"
+    meta, chapters, _ = parse_novel(root / (restored + ".md"))
+    assert meta["spec_ref"] == restored + ".spec.json"
+    assert meta["id"] == restored
+    assert meta["runtime_ref"] == restored + ".runtime.json"
+    assert chapters[0]["content"] == "two"
+    assert (root / (restored + ".bible.json")).exists()
+    assert len(client.get(f"/api/novels/{restored}/chapters/0/history").json["snapshots"]) == 1
+
+
+def test_book_bundle_collision_and_rollback(isolate_test_data_dirs, monkeypatch):
+    import app as backend
+    root = backend.NOVELS_DIR
+    client = backend.app.test_client()
+    path = root / "Old.md"
+    write_novel(path, {"title": "Old"}, [])
+    before = path.read_bytes()
+    (root / "New.spec.json").write_text("{}", encoding="utf-8")
+    assert client.post("/api/novels/Old/rename", json={"title": "New"}).status_code == 409
+    assert path.read_bytes() == before
+    (root / "Old.runtime.json").write_text("{}", encoding="utf-8")
+    replace = os.replace
+
+    def reject_publish(src, dst):
+        if Path(dst) == root / "Free.md":
+            raise PermissionError("busy")
+        return replace(src, dst)
+
+    monkeypatch.setattr(backend.os, "replace", reject_publish)
+    assert client.post("/api/novels/Old/rename", json={"title": "Free"}).status_code == 500
+    assert path.read_bytes() == before
+    assert (root / "Old.runtime.json").exists()
+    assert not list(root.glob("Free.*"))
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_original_job_uses_outline_and_resumes_without_duplicates(monkeypatch, as_json):
+    import app as backend
+    outline = {"chapters": [{"title": "第1章 A", "points": "alpha"},
+                            {"title": "第2章 B", "points": "beta"}]}
+    prompts = []
+    def generate(messages_fn, **kwargs):
+        prompts.append(messages_fn(""))
+        return f"第{len(prompts)}章 标题\nbody-{len(prompts)}"
+    monkeypatch.setattr(backend, "generate_text", generate)
+    monkeypatch.setattr(backend, "analyze_style", lambda *a, **kw: {})
+    monkeypatch.setattr(backend.threading.Thread, "start", lambda thread: thread.run())
+    client = backend.app.test_client()
+    data = {"title": "Original", "mode": "original", "chapters": 2,
+            "outline": json.dumps(outline) if as_json else outline}
+    job_id = client.post("/api/generate", json=data).json["job_id"]
+    assert backend.JOBS[job_id]["status"] == "done"
+    assert prompts[0][0]["content"] == backend.ORIGINAL_SYS
+    assert "alpha" in prompts[0][1]["content"] and "beta" in prompts[1][1]["content"]
+    path = backend.NOVELS_DIR / "Original.md"
+    meta, chapters, _ = parse_novel(path)
+    assert [c["title"] for c in chapters] == ["第1章 A", "第2章 B"]
+    write_novel(path, meta, chapters[:1])
+    assert client.post("/api/generate", json={"resume_novel": "Original"}).status_code == 200
+    assert len(prompts) == 3 and "beta" in prompts[-1][1]["content"]
+    assert len(parse_novel(path)[1]) == 2
+
+
+@pytest.mark.parametrize("title,source", [("Ref", "updated"), ("Reference", ""), ("Re", "")])
+def test_profile_reuse_requires_same_source(monkeypatch, tmpdir, title, source):
+    import app
+    monkeypatch.setattr(app, "NOVELS_DIR", tmpdir)
+    app.write_novel(tmpdir / "Ref.md", {"title": "Ref", "style_profile": {"revision": 1}}, [])
+    monkeypatch.setattr(app, "load_analysis_cache", lambda key: None)
+    monkeypatch.setattr(app, "save_analysis_cache", lambda *args: None)
+    monkeypatch.setattr(app, "analyze_style", lambda *args, **kwargs: {"revision": 2})
+    job = app.new_job("analyze", 1)
+    app.run_analyze_job(job, {"source_title": title, "source_text": source})
+    assert job["result"] == {"revision": 2}
+
+
+def test_stream_shorter_next_chapter(monkeypatch):
+    import app
+    job = app.new_job("continuation", 2)
+    app.update_job(job, current=1, streaming_text="first-long")
+    monkeypatch.setattr(app.time, "sleep", lambda _: app.update_job(
+        job, current=2, streaming_text="short", status="done"))
+    raw = app.app.test_client().get(f"/api/jobs/{job['id']}/stream").get_data(as_text=True)
+    events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: ")]
+    assert [e["text"] for e in events if e["type"] == "chunk"] == ["first-long", "short"]
+    assert events[1]["offset"] == 0
+    assert events[-1]["status"] == "done"

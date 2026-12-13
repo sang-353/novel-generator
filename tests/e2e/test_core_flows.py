@@ -935,3 +935,70 @@ def test_ambiguous_selection_keeps_result_without_overwriting(page, live_server)
     assert page.locator("#rd_assist_result_text").input_value()
     assert page.locator("#rd_assist_modal").is_visible()
     assert "手动复制" in page.locator("#toast").inner_text()
+
+
+def test_ast_contract(page, live_server):
+    assert page.request.post(live_server + "/api/novels/import-txt", data={
+        "title": "AstProbe", "text": "第1章 A\nsample"}).ok
+    page.goto(live_server + "/#read/AstProbe/0")
+    page.wait_for_function("readerData?.chapters[0]?.content")
+    page.route("**/api/generate-variants", lambda r: r.fulfill(json={
+        "variants": [{"title": "A1", "synopsis": "B2", "preview": "C3"}]}))
+    with page.expect_request("**/api/generate-variants") as req:
+        page.locator("#btn_ast_trigger_variants").evaluate("b => b.click()")
+    page.locator(".variant-choose-btn").first.evaluate("b => b.click()")
+    assert req.value.post_data_json["novel_name"] == "AstProbe"
+    value = page.locator("#ast_ct_instruction").input_value()
+    assert all(s in value for s in ["A1", "B2", "C3"])
+    page.route("**/api/generate", lambda r: r.fulfill(json={}))
+    with page.expect_request("**/api/generate") as gen:
+        page.evaluate("triggerQuickContinue()")
+    assert gen.value.post_data_json["new_instruction"] == value
+
+
+@pytest.mark.parametrize("status,label", [("error", "失败"), ("cancelled", "取消"), ("done", "完成")])
+def test_ast_stream_result(page, live_server, status, label):
+    title = "Ast" + status
+    assert page.request.post(live_server + "/api/novels/import-txt", data={
+        "title": title, "text": "第1章 A\nsample"}).ok
+    page.goto(live_server + "/#read/" + title + "/0")
+    page.wait_for_function("readerData?.chapters[0]?.content")
+    page.evaluate("window.messages = []; window.toast = msg => messages.push(msg); window.beforeAst = readerData")
+    events = [{"type": "chunk", "text": "first", "offset": 0},
+              {"type": "chunk", "text": "B", "offset": 0},
+              {"type": "done", "status": status, "message": "hint"}]
+    page.route("**/api/jobs/probe/stream", lambda r: r.fulfill(
+        content_type="text/event-stream", body="".join("data: " + json.dumps(e) + "\n\n" for e in events)))
+    page.evaluate("subscribeAstStream('probe')")
+    page.wait_for_function("messages.length")
+    assert label in page.evaluate("messages[0]")
+    assert page.locator("#ast_stream_body").text_content() == "B"
+    if status == "done":
+        page.wait_for_function("readerData !== beforeAst")
+
+
+def test_pasted_variant_uses_source_and_chosen_instruction(page, live_server):
+    page.goto(live_server)
+    page.wait_for_selector("#view-original.active")
+    page.evaluate("""async () => {
+      window.calls = [];
+      window.api = async (url, method, data) => {
+        if (url === '/api/generate-variants') {
+          calls.push(data);
+          return { variants: [{id:'A', title:'choice', synopsis:'synopsis', preview:'sample'}] };
+        }
+        if (url === '/api/generate') {
+          calls.push(data);
+          throw Error('stop');
+        }
+        return {};
+      };
+      await runVariantsFlow({source_title:'revision', source_text:'pasted', extra:'direction'});
+      document.querySelector('#ct_variants_cards .variant-select-btn').click();
+    }""")
+    variants, generation = page.evaluate("calls")
+    assert variants["source_text"] == "pasted"
+    assert variants["source_title"] == "revision"
+    assert not variants.get("novel_name")
+    assert "sample" in generation["new_instruction"]
+    assert generation["extra"] == "direction"

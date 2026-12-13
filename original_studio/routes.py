@@ -17,6 +17,8 @@ from original_studio.engine import (
     get_stage_runner,
     refine_spec_field,
     start_stage_generation,
+    stage_result,
+    save_stage_beats,
 )
 from original_studio.models import (
     delete_studio_draft,
@@ -48,6 +50,9 @@ def _check_original_access():
         runner = get_stage_runner(job_id)
         if runner:
             return _guard_private_novel(runner.novel_id, data)
+        result = stage_result(job_id)
+        if result:
+            return _guard_private_novel(result["novel_id"], data)
         return
     novel_id = data.get("novel_id") or data.get("name")
     if isinstance(novel_id, str) and novel_id.strip():
@@ -197,10 +202,11 @@ def api_stage_beats():
         beats_list = data.get("beats")
         if not isinstance(beats_list, list):
             return jsonify({"code": 400, "error": "action 为 save 时 beats 必须为数组"}), 400
-        runtime = load_novel_runtime(stem)
-        runtime["current_stage_index"] = stage_index
-        runtime["current_stage_beats"] = beats_list
-        save_novel_runtime(stem, runtime)
+        try:
+            beats_list = save_stage_beats(stem, stage_index, beats_list)
+        except (ValueError, RuntimeError) as exc:
+            code = 409 if isinstance(exc, RuntimeError) else 400
+            return jsonify({"code": code, "error": str(exc)}), code
         return jsonify({"code": 200, "msg": "beats saved", "data": {"stage_index": stage_index, "beats": beats_list}})
 
     else:
@@ -279,7 +285,8 @@ def api_stage_status(job_id: str):
                 "is_active": True,
             },
         })
-    return jsonify({"code": 200, "data": {"job_id": job_id, "is_active": False, "status": "finished"}})
+    result = stage_result(job_id) or {"job_id": job_id, "is_active": False, "status": "finished"}
+    return jsonify({"code": 200, "data": result})
 
 
 # =========================================================================
@@ -290,7 +297,13 @@ def api_stage_status(job_id: str):
 def api_stage_stream(job_id: str):
     runner = get_stage_runner(job_id)
     if not runner:
-        return jsonify({"code": 404, "error": f"未找到活跃任务流: {job_id}"}), 404
+        result = stage_result(job_id)
+        if not result:
+            return jsonify({"code": 404, "error": f"未找到活跃任务流: {job_id}"}), 404
+        kind = {"awaiting_review": "stage_complete", "cancelled": "cancelled"}.get(result["status"], "error")
+        payload = {"job_id": job_id, "data": {"stage_index": result["stage_index"], "status": result["status"]}}
+        return Response(f"event: {kind}\ndata: {json.dumps(payload)}\n\n",
+                        mimetype="text/event-stream", headers={"Cache-Control": "no-cache"})
 
     path = safe_novel_path(runner.novel_id)
     private = path and read_meta_only(path).get("private")
@@ -306,7 +319,9 @@ def api_stage_stream(job_id: str):
                 if event_type in ("stage_complete", "cancelled", "error"):
                     break
             except queue.Empty:
-                if runner.is_cancelled:
+                if runner.terminal:
+                    event_type, payload = runner.terminal
+                    yield f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                     break
                 # 发送 SSE keep-alive 注释行
                 yield ": ping\n\n"
@@ -350,6 +365,10 @@ def api_stage_checkpoint():
                 "msg": "checkpoint applied and spec updated",
                 "data": {"next_stage_index": stage_index + 1, "status": "idle"},
             })
+        except ValueError as e:
+            return jsonify({"code": 400, "error": str(e)}), 400
+        except RuntimeError as e:
+            return jsonify({"code": 409, "error": str(e)}), 409
         except Exception as e:
             return jsonify({"code": 500, "error": f"回写大纲失败: {str(e)}"}), 500
 

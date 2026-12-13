@@ -208,6 +208,12 @@ def validate_runtime(data: Any) -> Dict[str, Any]:
         "clues_ledger": story_state.get("clues_ledger") if isinstance(story_state.get("clues_ledger"), list) else [],
     }
 
+    # 旧版只保存当前卷。切卷前将其纳入按卷索引，保留已保存的其他卷。
+    stored = data.get("beats_by_stage") or {}
+    beats_by_stage = {str(k): v for k, v in stored.items() if isinstance(v, list)}
+    if current_stage_beats:
+        beats_by_stage[str(current_stage_index)] = current_stage_beats
+
     checkpoints = data.get("checkpoints") if isinstance(data.get("checkpoints"), list) else []
 
     return {
@@ -216,6 +222,7 @@ def validate_runtime(data: Any) -> Dict[str, Any]:
         "current_stage_index": current_stage_index,
         "active_job": active_job,
         "current_stage_beats": current_stage_beats,
+        "beats_by_stage": beats_by_stage,
         "story_state": normalized_story_state,
         "checkpoints": checkpoints,
     }
@@ -228,6 +235,7 @@ def default_runtime() -> Dict[str, Any]:
         "current_stage_index": 1,
         "active_job": None,
         "current_stage_beats": [],
+        "beats_by_stage": {},
         "story_state": {
             "rolling_summary": "",
             "characters_ledger": {},

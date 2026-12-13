@@ -11,7 +11,9 @@ from typing import Any, Dict, Generator, List, Optional, Tuple
 from app import (
     NOVELS_DIR,
     ORIGINAL_SYS,
+    JobCancelledError,
     acquire_book,
+    book_busy,
     chat,
     context_from,
     extract_json,
@@ -44,6 +46,12 @@ from original_studio.models import (
 # 内存中活跃的任务运行期实例映射：job_id -> StageRunner
 _RUNNER_LOCK = threading.Lock()
 ACTIVE_RUNNERS: Dict[str, "StageRunner"] = {}
+_STAGE_RESULTS = {}
+
+
+def stage_result(job_id):
+    with _RUNNER_LOCK:
+        return _STAGE_RESULTS.get(job_id)
 
 
 # =========================================================================
@@ -314,6 +322,7 @@ def generate_stage_beats(
     novel_id: str,
     stage_index: int,
     provider_id: Optional[str] = None,
+    *, owner=None,
 ) -> List[Dict[str, Any]]:
     """依据阶段四大锚点及故事状态记忆，推导出本卷 6~12 章的章节节拍表 (Beat List)。"""
     spec = load_novel_spec(novel_id)
@@ -389,11 +398,32 @@ def generate_stage_beats(
                 "is_generated": False,
             })
 
-    # 保存进 runtime
-    runtime["current_stage_index"] = stage_index
-    runtime["current_stage_beats"] = clean_beats
-    save_novel_runtime(novel_id, runtime)
-    return clean_beats
+    if not clean_beats:
+        raise ValueError("未生成有效节拍，请重试")
+    return save_stage_beats(novel_id, stage_index, clean_beats, owner=owner)
+
+
+def save_stage_beats(novel_id, stage_index, beats, *, owner=None):
+    """已完成节拍绑定卷号和卷内顺序，前端回传的进度不能覆盖服务端记录。"""
+    with lock_novel(novel_id):
+        if book_busy(novel_id) and not owner:
+            raise RuntimeError("分卷写作中，请结束后再修改节拍")
+        runtime = load_novel_runtime(novel_id)
+        old = runtime["beats_by_stage"].get(str(stage_index), [])
+        if not beats or not all(isinstance(b, dict) for b in beats):
+            raise ValueError("节拍表不能为空且每章必须是对象")
+        # 重新推演返回整卷计划，已落盘的节拍仍以服务端为准。
+        completed = {i for i, beat in enumerate(old) if beat.get("is_generated")}
+        normalized = []
+        for i in range(max(len(beats), max(completed, default=-1) + 1)):
+            if i in completed or i >= len(beats):
+                normalized.append(old[i])
+            else:
+                normalized.append(dict(beats[i], chapter_offset=i + 1, is_generated=False))
+        runtime["current_stage_index"] = stage_index
+        runtime["current_stage_beats"] = normalized
+        save_novel_runtime(novel_id, runtime)
+        return load_novel_runtime(novel_id)["current_stage_beats"]
 
 
 # =========================================================================
@@ -406,9 +436,11 @@ def update_story_state_after_chapter(
     chapter_content: str,
     chapter_idx: int,
     provider_id: Optional[str] = None,
+    *, runtime=None,
 ) -> Dict[str, Any]:
     """单章落盘后触发微型增量抽取，更新 rolling_summary、characters_ledger 与 clues_ledger。"""
-    runtime = load_novel_runtime(novel_id)
+    if runtime is None:
+        runtime = load_novel_runtime(novel_id)
     story_state = runtime.get("story_state") or {}
     curr_summary = story_state.get("rolling_summary") or ""
     characters_ledger = story_state.get("characters_ledger") or {}
@@ -512,6 +544,8 @@ class StageRunner:
         self.provider_id = provider_id
         self.job_id = f"job_{sanitize_filename(novel_id)}_{stage_index}_{uuid.uuid4().hex[:6]}"
         self.event_queue: queue.Queue = queue.Queue(maxsize=1000)
+        self._emit_lock = threading.Lock()
+        self.terminal = None
         self.is_paused = False
         self.is_cancelled = False
         self.thread: Optional[threading.Thread] = None
@@ -524,7 +558,22 @@ class StageRunner:
             "timestamp": now_iso(),
             "data": data,
         }
-        self.event_queue.put((event_type, payload))
+        # 预览断开时只丢弃积压的预览事件，终态单独留存供重连查询。
+        with self._emit_lock:
+            if self.terminal:
+                return
+            if event_type in ("stage_complete", "error", "cancelled"):
+                self.terminal = event_type, payload
+            try:
+                self.event_queue.put_nowait((event_type, payload))
+            except queue.Full:
+                if event_type == "token":
+                    return
+                try:
+                    self.event_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                self.event_queue.put_nowait((event_type, payload))
 
     def start(self):
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -545,12 +594,15 @@ class StageRunner:
         self.emit("status_change", {"status": "writing"})
 
     def cancel(self):
-        self.is_cancelled = True
-        runtime = load_novel_runtime(self.novel_id)
-        runtime["status"] = "idle"
-        runtime["active_job"] = None
-        save_novel_runtime(self.novel_id, runtime)
-        self.emit("status_change", {"status": "cancelled"})
+        with lock_novel(self.novel_id):
+            if self.terminal:
+                return
+            self.is_cancelled = True
+            self.emit("status_change", {"status": "cancelled"})
+
+    def _check_cancelled(self):
+        if self.is_cancelled:
+            raise JobCancelledError()
 
     def _run(self):
         stem = sanitize_filename(self.novel_id)
@@ -564,12 +616,16 @@ class StageRunner:
                 self.emit("error", {"message": "找不到 spec 文件"})
                 return
 
+            stage = next((s for s in spec["stages"] if s["stage_index"] == self.stage_index), None)
+            if not stage:
+                raise ValueError(f"找不到第 {self.stage_index} 卷")
             runtime = load_novel_runtime(self.novel_id)
-            beats = runtime.get("current_stage_beats") or []
+            beats = runtime["beats_by_stage"].get(str(self.stage_index), [])
             if not beats:
-                beats = generate_stage_beats(self.novel_id, self.stage_index, self.provider_id)
+                beats = generate_stage_beats(self.novel_id, self.stage_index, self.provider_id, owner=self.job_id)
                 runtime = load_novel_runtime(self.novel_id)
 
+            self._check_cancelled()
             runtime["current_stage_index"] = self.stage_index
             runtime["current_stage_beats"] = beats
             runtime["status"] = "writing"
@@ -591,8 +647,20 @@ class StageRunner:
                 revision = _manuscript_revision(md_path)
                 meta, chapters, _ = parse_novel(md_path, repair=False)
 
-            for beat in beats:
+            for offset, beat in enumerate(beats, 1):
                 if beat.get("is_generated"):
+                    continue
+                # 正文与提交标记同文件原子写入。中断后仅补做故事状态更新。
+                commit_key = f"{self.stage_index}:{offset}"
+                committed = meta.get("stage_commits", {}).get(commit_key)
+                if committed:
+                    pos = committed["index"]
+                    if (pos >= len(chapters) or committed["title"] != beat["title"]
+                            or chapters[pos]["title"] != committed["title"]):
+                        raise ValueError("已写章节与节拍不一致，请先核对目录")
+                    beat.update(is_generated=True, global_chapter_idx=pos + 1)
+                    update_story_state_after_chapter(stem, beat["title"], chapters[pos]["content"],
+                                                     pos + 1, self.provider_id, runtime=runtime)
                     continue
 
                 while self.is_paused:
@@ -600,9 +668,7 @@ class StageRunner:
                         break
                     time.sleep(0.5)
 
-                if self.is_cancelled:
-                    self.emit("cancelled", {"message": "任务已取消"})
-                    return
+                self._check_cancelled()
 
                 ch_offset = beat.get("chapter_offset", 1)
                 global_idx = len(chapters) + 1
@@ -637,8 +703,7 @@ class StageRunner:
                 )
 
                 def on_token(token):
-                    if self.is_cancelled:
-                        raise RuntimeError("Job Cancelled")
+                    self._check_cancelled()
                     self.emit("token", {"token": token})
 
                 # 生成正文
@@ -654,18 +719,18 @@ class StageRunner:
 
                 # 正文落盘
                 with lock_novel(stem):
+                    self._check_cancelled()
                     meta["current_volume"] = self.stage_index
-                    chapters.append({"title": ch_title, "content": body})
+                    meta.setdefault("stage_commits", {})[commit_key] = {"index": len(chapters), "title": ch_title}
+                    chapters.append({"title": ch_title, "content": body, "volume": stage["title"]})
                     meta["total_words"] = sum(len(re.sub(r"\s", "", c["content"])) for c in chapters)
                     meta["updated_at"] = now_iso()
                     revision = _write_generated(md_path, meta, chapters, revision)
 
                 # 更新故事状态与节拍标记
-                beat["is_generated"] = True
-                runtime["current_stage_beats"] = beats
-                save_novel_runtime(self.novel_id, runtime)
+                beat.update(is_generated=True, global_chapter_idx=global_idx)
                 new_story_state = update_story_state_after_chapter(
-                    self.novel_id, ch_title, body, global_idx, self.provider_id
+                    self.novel_id, ch_title, body, global_idx, self.provider_id, runtime=runtime
                 )
                 runtime["story_state"] = new_story_state
 
@@ -676,15 +741,15 @@ class StageRunner:
                 })
                 self.emit("story_state_sync", new_story_state)
 
-            # 本阶段全部完成，进入检查点评审态
-            runtime["current_stage_beats"] = beats
-            runtime["status"] = "awaiting_review"
-            runtime["active_job"] = None
-            save_novel_runtime(self.novel_id, runtime)
-            self.emit("stage_complete", {
-                "stage_index": self.stage_index,
-                "message": f"第 {self.stage_index} 阶段全部章节生成完毕，请复盘检查点报告",
-            })
+            with lock_novel(stem):
+                self._check_cancelled()
+                runtime["status"] = "awaiting_review"
+                runtime["active_job"] = None
+                save_novel_runtime(self.novel_id, runtime)
+                self.emit("stage_complete", {
+                    "stage_index": self.stage_index,
+                    "message": f"第 {self.stage_index} 阶段全部章节生成完毕，请复盘检查点报告",
+                })
 
         except Exception as e:
             if self.is_cancelled:
@@ -697,11 +762,22 @@ class StageRunner:
                 self.emit("error", {"error": str(e)})
                 runtime = load_novel_runtime(self.novel_id)
                 runtime["status"] = "failed"
+                runtime["active_job"] = None
                 save_novel_runtime(self.novel_id, runtime)
         finally:
-            release_book(stem)
+            release_book(stem, self.job_id)
             with _RUNNER_LOCK:
                 ACTIVE_RUNNERS.pop(self.job_id, None)
+                if self.terminal:
+                    kind, _ = self.terminal
+                    _STAGE_RESULTS[self.job_id] = {
+                        "job_id": self.job_id, "novel_id": stem, "stage_index": self.stage_index,
+                        "status": {"stage_complete": "awaiting_review", "error": "failed",
+                                   "cancelled": "cancelled"}[kind],
+                        "is_active": False,
+                    }
+                    if len(_STAGE_RESULTS) > 128:
+                        _STAGE_RESULTS.pop(next(iter(_STAGE_RESULTS)))
 
 
 def start_stage_generation(novel_id: str, stage_index: int, provider_id: Optional[str] = None) -> StageRunner:
@@ -712,8 +788,15 @@ def start_stage_generation(novel_id: str, stage_index: int, provider_id: Optiona
                 raise RuntimeError(f"小说《{stem}》已有任务运行中 (job_id: {r.job_id})")
 
         runner = StageRunner(stem, stage_index, provider_id)
+        if not acquire_book(stem, holder=runner.job_id):
+            raise RuntimeError(f"小说《{stem}》已有任务运行中")
         ACTIVE_RUNNERS[runner.job_id] = runner
-        runner.start()
+        try:
+            runner.start()
+        except Exception:
+            ACTIVE_RUNNERS.pop(runner.job_id, None)
+            release_book(stem, runner.job_id)
+            raise
         return runner
 
 
@@ -770,34 +853,51 @@ def evaluate_stage_checkpoint(novel_id: str, stage_index: int, provider_id: Opti
     )
     report = extract_json(raw_eval) or {}
 
-    # 记录进 runtime 历史
-    checkpoints = runtime.get("checkpoints") or []
-    checkpoints.append({
-        "stage_index": stage_index,
-        "completed_at": now_iso(),
-        "report": report,
-    })
-    runtime["checkpoints"] = checkpoints
-    save_novel_runtime(novel_id, runtime)
+    # 评估在锁外调用模型，写入前重新读取最新进度。
+    with lock_novel(novel_id):
+        runtime = load_novel_runtime(novel_id)
+        runtime["checkpoints"].append({
+            "stage_index": stage_index,
+            "completed_at": now_iso(),
+            "report": report,
+        })
+        save_novel_runtime(novel_id, runtime)
     return report
 
 
 def apply_checkpoint_writeback(novel_id: str, stage_index: int, spec_modifications: Dict[str, Any]) -> bool:
     """创作者点击确认采纳后，将检查点建议自适应回写至 novel_spec.json 的后续阶段锚点。"""
-    spec = load_novel_spec(novel_id)
-    if not spec:
-        raise ValueError("未找到小说设定集")
+    # 已取消的任务仍需清理运行状态。等待时不能占用它的写盘锁。
+    with _RUNNER_LOCK:
+        closing = next((r.thread for r in ACTIVE_RUNNERS.values()
+                        if r.novel_id == novel_id and r.is_cancelled), None)
+    if closing and closing.is_alive():
+        closing.join(timeout=1)
+    with lock_novel(novel_id):
+        spec = load_novel_spec(novel_id)
+        if not spec:
+            raise ValueError("未找到小说设定集")
 
-    # 更新后续 stages 锚点
-    next_stages_data = spec_modifications.get("stages") or []
-    if next_stages_data:
-        spec["stages"] = next_stages_data
-    save_novel_spec(novel_id, spec)
-
-    # 推进 runtime 进入下一阶段准备态
-    runtime = load_novel_runtime(novel_id)
-    runtime["current_stage_index"] = stage_index + 1
-    runtime["status"] = "idle"
-    runtime["current_stage_beats"] = []
-    save_novel_runtime(novel_id, runtime)
-    return True
+        stages = spec_modifications.get("stages") if isinstance(spec_modifications, dict) else None
+        if not isinstance(stages, list):
+            raise ValueError("缺少下一卷修订内容")
+        target = next((s for s in stages if isinstance(s, dict) and s.get("stage_index") == stage_index + 1), None)
+        anchors = target and target.get("anchors")
+        keys = ("stage_goal", "main_obstacle", "climax_hook", "transition_springboard")
+        if not isinstance(anchors, dict) or not any(isinstance(anchors.get(k), str) and anchors[k].strip() for k in keys):
+            raise ValueError("缺少下一卷有效锚点")
+        if book_busy(novel_id):
+            raise RuntimeError("写作中不能回写复盘")
+        current = next((s for s in spec["stages"] if s["stage_index"] == stage_index + 1), None)
+        if current:
+            current["anchors"].update({k: anchors[k].strip() for k in keys
+                                       if isinstance(anchors.get(k), str) and anchors[k].strip()})
+        else:
+            spec["stages"].append(target)
+        runtime = load_novel_runtime(novel_id)
+        runtime["current_stage_index"] = stage_index + 1
+        runtime["status"] = "idle"
+        runtime["current_stage_beats"] = runtime["beats_by_stage"].get(str(stage_index + 1), [])
+        save_novel_spec(novel_id, spec)
+        save_novel_runtime(novel_id, runtime)
+        return True
