@@ -286,7 +286,11 @@ def test_core_flow_studio_chapter_reorder(page, live_server):
             }})
         }});
     }}""")
-    page.wait_for_timeout(300)
+    url = f"{live_server}/api/novels/{urllib.parse.quote(title)}"
+    seed = page.request.post(url + "/reorder-chapters", data={"order": [
+        {"index": 0}, {"index": 1, "volume": "上卷"}, {"index": 2, "volume": "下卷"},
+    ]})
+    assert seed.ok
 
     page.evaluate(f"openReader({json.dumps(title)})")
     page.wait_for_timeout(500)
@@ -305,17 +309,31 @@ def test_core_flow_studio_chapter_reorder(page, live_server):
     # 点击第1章的下移按钮
     down_btn = items.nth(0).locator(".toc-reorder-btn[data-act='down']")
     assert down_btn.is_visible(), "未找到第1章下移按钮"
-    down_btn.click()
-    page.wait_for_timeout(600)
+    with page.expect_response(lambda r: r.url.endswith("/reorder-chapters")) as move:
+        down_btn.click()
+    assert move.value.ok
 
     # 刷新后验证持久化顺序：乙篇变第一，甲篇变第二
-    page.evaluate(f"openReader({json.dumps(title)}, 0, {{ reload: true }})")
-    page.wait_for_timeout(500)
+    page.reload()
+    page.locator("#rd_toc_list .toc-item").first.wait_for(state="attached")
     items_after = page.locator("#rd_toc_list .toc-item")
     new_first_title = items_after.nth(0).locator(".t").text_content() or ""
     new_second_title = items_after.nth(1).locator(".t").text_content() or ""
     assert "乙篇" in new_first_title, f"重新排序后第一章应为乙篇，实际为: {new_first_title}"
     assert "甲篇" in new_second_title, f"重新排序后第二章应为甲篇，实际为: {new_second_title}"
+    expected = [
+        ("第2章 乙篇", "乙篇正文。", "上卷"),
+        ("第1章 甲篇", "甲篇正文。", "正文"),
+        ("第3章 丙篇", "丙篇正文。", "下卷"),
+    ]
+    saved = page.request.get(url).json()["chapters"]
+    assert [(c["title"], c["content"], c["volume"]) for c in saved] == expected
+    for i, (chapter_title, body, volume) in enumerate(expected):
+        item = items_after.nth(i)
+        assert volume in item.locator("xpath=preceding-sibling::*[contains(@class,'toc-vol-header')][1]").inner_text()
+        item.locator(".toc-title-btn").click()
+        page.wait_for_function("body => document.querySelector('#rd_content .chapter-body')?.textContent.trim() === body", arg=body)
+        assert page.locator("#rd_content .chapter-title").inner_text() == chapter_title
     monitor.assert_no_errors("章节移动重排")
 
 
@@ -849,3 +867,71 @@ def test_core_flow_txt_import_via_ui_with_preview(page, live_server, tmp_path):
     monitor.assert_no_errors("TXT 界面导入与分章预览")
 
 
+
+
+def test_append_chapter_save_and_reload(page, live_server):
+    url = live_server + "/api/novels/AppendProbe"
+    assert page.request.post(live_server + "/api/novels/import-txt",
+                             data={"title": "AppendProbe", "text": "第1章 A\nfirst"}).ok
+    before = page.request.get(url + "?toc=1").json()["chapter_order_revision"]
+    page.goto(live_server + "/#read/AppendProbe/0")
+    page.locator("#rd_toc_add_ch_btn").click()
+    page.locator("#rd_inline_input").fill("第2章 B")
+    page.locator("#rd_inline_confirm_btn").click()
+    page.locator("#rd_edit_body_inp").fill("second")
+    assert len(page.request.get(url).json()["chapters"]) == 2
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/chapter/1")) as saved:
+        page.locator("#rd_edit_save_btn").click()
+    assert saved.value.ok
+    page.reload()
+    page.wait_for_selector("#rd_content .chapter-body")
+    assert page.locator("#rd_content .chapter-body").inner_text().strip() == "second"
+    assert page.request.post(url + "/chapters/append", data={
+        "title": "stale", "chapter_order_revision": before,
+    }).status == 409
+    assert [c["content"] for c in page.request.get(url).json()["chapters"]] == ["first", "second"]
+
+
+def test_replace_invalidates_cached_and_prefetched_chapters(page, live_server):
+    url = live_server + "/api/novels/ReplaceCache"
+    assert page.request.post(live_server + "/api/novels/import-txt", data={
+        "title": "ReplaceCache", "text": "第1章 A\nold A\n第2章 B\nold B"
+    }).ok
+    page.goto(live_server + "/#read/ReplaceCache/0")
+    page.wait_for_function("readerData?.chapters[1]?.content === 'old B'")
+    page.locator("#rd_search_replace_btn").click()
+    page.fill("#sr_find_input", "old")
+    page.fill("#sr_replace_input", "new")
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.evaluate("runSearchReplace(false)")
+    assert page.locator("#rd_content .chapter-body").inner_text().strip() == "new A"
+    page.evaluate("gotoChapter(1)")
+    page.locator("#rd_edit_btn").click()
+    assert page.locator("#rd_edit_body_inp").input_value() == "new B"
+    page.locator("#rd_edit_body_inp").fill("new B edited")
+    with page.expect_response(lambda r: r.url.endswith("/chapter/1") and r.request.method == "POST"):
+        page.locator("#rd_edit_save_btn").click()
+    assert [c["content"] for c in page.request.get(url).json()["chapters"]] == ["new A", "new B edited"]
+
+
+def test_ambiguous_selection_keeps_result_without_overwriting(page, live_server):
+    url = live_server + "/api/novels/RepeatedText"
+    text = "same / same"
+    assert page.request.post(live_server + "/api/novels/import-txt", data={
+        "title": "RepeatedText", "text": "第1章 A\n" + text
+    }).ok
+    page.goto(live_server + "/#read/RepeatedText/0")
+    page.wait_for_selector(".chapter-body")
+    page.evaluate("""() => {
+        const node = document.querySelector('.chapter-body p').firstChild;
+        const start = node.textContent.lastIndexOf('same');
+        window.getSelection().setBaseAndExtent(node, start, node, start + 4);
+        openAssistModal('expand');
+    }""")
+    page.wait_for_selector("#rd_assist_result_wrap")
+    page.locator("#rd_assist_apply_btn").click()
+    page.wait_for_load_state("networkidle")
+    assert page.request.get(url + "/chapter/0").json()["content"] == text
+    assert page.locator("#rd_assist_result_text").input_value()
+    assert page.locator("#rd_assist_modal").is_visible()
+    assert "手动复制" in page.locator("#toast").inner_text()

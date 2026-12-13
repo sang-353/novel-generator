@@ -64,6 +64,37 @@ def test_reorder_chapters_and_volumes(client):
         if p.exists():
             p.unlink()
 
+@pytest.mark.parametrize("order", [
+    [0, 1, 1], [False, 1], [{"index": 0}], [{"index": 1}, {"index": 1}],
+])
+def test_reorder_rejects_invalid_permutations(client, order):
+    path = app_module.NOVELS_DIR / "排序校验.md"
+    write_novel(path, {}, [{"title": title, "content": title} for title in ("甲", "乙")])
+    before = path.read_bytes()
+    response = client.post(f"/api/novels/{path.stem}/reorder-chapters", json={"order": order})
+    assert response.status_code == 400
+    assert path.read_bytes() == before
+
+
+def test_reorder_rejects_stale_directory(client):
+    path = app_module.NOVELS_DIR / "目录冲突.md"
+    # 同名章节也必须能识别排序变化。
+    write_novel(path, {}, [{"title": "同名", "content": body} for body in ("甲", "乙")])
+    url = f"/api/novels/{path.stem}"
+    revision = client.get(url + "?toc=1").get_json()["chapter_order_revision"]
+    response = client.post(url + "/reorder-chapters", json={"order": [1, 0]})
+    assert response.status_code == 200
+    latest = client.get(url + "?toc=1").get_json()["chapter_order_revision"]
+    assert latest == response.get_json()["chapter_order_revision"]
+    assert latest != revision
+    before = path.read_bytes()
+    response = client.post(url + "/reorder-chapters", json={
+        "order": [1, 0], "chapter_order_revision": revision,
+    })
+    assert response.status_code == 409
+    assert path.read_bytes() == before
+
+
 def test_chapter_history_and_restore(client):
     book_name = "test_history_book"
     p = app_module.NOVELS_DIR / f"{book_name}.md"
@@ -330,3 +361,71 @@ def test_batch_delete_chapters_api(client):
             p.unlink()
 
 
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_deleted_backup_inserts_without_losing_next_chapter(client, batch):
+    path = app_module.NOVELS_DIR / "restore.md"
+    chapters = [{"title": k, "content": k, "volume": "卷" + k} for k in "ABC"]
+    write_novel(path, {}, chapters)
+    url = "/api/novels/restore/chapters/"
+    if batch:
+        result = client.post(url + "batch-delete", json={"indices": [1], "auto_realign": False})
+    else:
+        result = client.post(url + "delete", json={"index": 1})
+    assert result.status_code == 200
+    file = client.get("/api/trash/chapters").json[0]["file"]
+    assert client.post(f"/api/trash/chapters/{file}/restore").status_code == 200
+    assert parse_novel(path)[1] == chapters
+    assert client.post(f"/api/trash/chapters/{file}/restore").status_code == 404
+
+
+def test_snapshot_cannot_restore_to_another_book_or_shifted_chapter(client):
+    chapters = [{"title": k, "content": k} for k in "AB"]
+    for name in ("one", "two"):
+        write_novel(app_module.NOVELS_DIR / f"{name}.md", {}, chapters)
+    client.post("/api/novels/one/chapter/0", json={"content": "new"})
+    snap = client.get("/api/novels/one/chapters/0/history").json["snapshots"][0]
+    for target in ("two/chapters/0", "one/chapters/1"):
+        res = client.post(f"/api/novels/{target}/restore-snapshot", json={"snapshot_id": snap["id"]})
+        assert res.status_code in (404, 409)
+    client.post("/api/novels/one/reorder-chapters", json={"order": [1, 0]})
+    res = client.post("/api/novels/one/chapters/0/restore-snapshot", json={"snapshot_id": snap["id"]})
+    assert res.status_code == 409
+    assert client.get("/api/novels/one/chapter/0").json["content"] == "B"
+
+
+def test_deleted_backup_rejects_reused_book_name(client):
+    path = app_module.NOVELS_DIR / "Reuse.md"
+    write_novel(path, {}, [{"title": "A", "content": "previous"}])
+    assert client.post("/api/novels/Reuse/chapters/delete", json={"index": 0}).status_code == 200
+    file = client.get("/api/trash/chapters").json[0]["file"]
+    assert client.delete("/api/novels/Reuse").status_code == 200
+    write_novel(path, {}, [{"title": "B", "content": "next"}])
+    before = path.read_bytes()
+    assert client.post(f"/api/trash/chapters/{file}/restore").status_code == 409
+    assert path.read_bytes() == before
+
+
+def test_legacy_backup_only_inserts_copy(client):
+    path = app_module.NOVELS_DIR / "Legacy.md"
+    write_novel(path, {}, [{"title": "B", "content": "keep"}])
+    old = {"novel": "Legacy", "index": 0, "title": "A", "content": "old"}
+    (app_module.CHAPTER_BACKUP_DIR / "old.json").write_text(json.dumps(old), encoding="utf-8")
+    assert client.post("/api/trash/chapters/old.json/restore").status_code == 200
+    assert [c["content"] for c in parse_novel(path)[1]] == ["old", "keep"]
+
+
+def test_backup_list_marks_unavailable_restore_targets(client):
+    path = app_module.NOVELS_DIR / "CheckBackup.md"
+    write_novel(path, {}, [{"title": "A", "content": "first"}])
+    assert client.post("/api/novels/CheckBackup/chapter/0", json={"content": "second"}).status_code == 200
+    version = client.get("/api/trash/chapters").json[0]["file"]
+    assert client.post("/api/novels/CheckBackup/chapters/delete", json={"index": 0}).status_code == 200
+    backups = client.get("/api/trash/chapters").json
+    available = {item["file"]: item["can_restore"] for item in backups}
+    assert available[version] is False
+    deleted = next(key for key in available if key != version)
+    assert available[deleted] is True
+    assert client.post(f"/api/trash/chapters/{deleted}/restore").status_code == 200
+    assert client.get("/api/trash/chapters").json[0]["can_restore"] is True

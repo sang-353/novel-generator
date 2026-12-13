@@ -42,7 +42,8 @@ async function loadChapterBackups() {
       <div class="trash-row">
         <span class="t">《${escapeHtml(it.novel)}》第 ${it.index + 1} 章 · ${escapeHtml(it.title || '')}</span>
         <span class="mini">${it.ts || ''}</span>
-        <button class="ghost" data-file="${escapeHtml(it.file)}" data-act="restore">恢复</button>
+        <button class="ghost" data-file="${escapeHtml(it.file)}" data-act="restore"
+          ${it.can_restore === false ? 'disabled' : ''}>${escapeHtml(it.restore_blocker || '恢复')}</button>
         <button class="ghost" style="color:var(--err)" data-file="${escapeHtml(it.file)}" data-act="purge">删除快照</button>
       </div>`).join('');
     box.querySelectorAll('[data-act]').forEach(btn => {
@@ -50,7 +51,11 @@ async function loadChapterBackups() {
         const file = btn.dataset.file;
         try {
           if (btn.dataset.act === 'restore') {
-            if (!confirm('将把该章节恢复回原书对应位置（覆盖当前章节），确定？')) return;
+            const backup = items.find(item => item.file === file);
+            const message = backup.restore_mode === 'replace'
+              ? '确认还原原章节？当前内容会自动备份。'
+              : '确认将备份插入原书？现有章节将保留。';
+            if (!confirm(message)) return;
             const r = await api('/api/trash/chapters/' + encodeURIComponent(file) + '/restore', 'POST');
             toast('已恢复章节「' + r.title + '」');
           } else {
@@ -273,7 +278,7 @@ function renderLibraryView() {
         rename: () => openRenameModal(name, item ? item.title : name),
         privacy: () => {
           api('/api/novels/' + encodeURIComponent(name) + '/privacy', 'POST', { private: true })
-            .then(() => { toast('已移入隐私书架'); loadLibrary(); loadPrivateShelf(); })
+            .then(() => { clearPrivateReader(name); toast('已移入隐私书架'); loadLibrary(); loadPrivateShelf(); })
             .catch(err => { if (err.locked) toast('隐私书架已锁定，请先解锁'); else toast(err.message); });
         },
         export_txt: () => exportNovel(name, 'txt'),
@@ -324,6 +329,7 @@ function renderLibraryView() {
       e.stopPropagation();
       try {
         await api('/api/novels/' + encodeURIComponent(name) + '/privacy', 'POST', { private: true });
+        clearPrivateReader(name);
         toast('已移入隐私书架');
         loadLibrary();
         loadPrivateShelf();
@@ -511,10 +517,15 @@ on('pv_password', 'keydown', e => {
   if (e.key === 'Enter') { e.preventDefault(); unlockPrivate(); }
 });
 on('pv_lock', async () => {
-  try { await api('/api/privacy/lock', 'POST'); } catch (e) { /* 忽略 */ }
+  const revoke = api('/api/privacy/lock', 'POST');
   setPrivacyToken('');
+  try {
+    await revoke;
+    toast('隐私书架已锁定');
+  } catch (e) {
+    toast('本页已锁定，服务端令牌注销失败');
+  }
   await loadPrivateShelf();
-  toast('隐私书架已锁定');
 });
 
 

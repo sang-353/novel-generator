@@ -312,24 +312,42 @@ def test_multi_user_concurrent_editing(browser, live_server, test_env_setup):
     # 2. 场景 B：Context 1 与 Context 2 同时编辑相同章节（第 1 章）
     page1.locator("#rd_edit_btn").click()
     page1.wait_for_timeout(200)
-    page1.fill("#rd_edit_body_inp", "【并发冲突-A版修改】")
-
     page2.evaluate("gotoChapter(0)")
     page2.wait_for_timeout(300)
     page2.locator("#rd_edit_btn").click()
-    page2.wait_for_timeout(200)
-    page2.fill("#rd_edit_body_inp", "【并发冲突-B版修改】")
+    editor_a = page1.locator("#rd_edit_body_inp")
+    editor_b = page2.locator("#rd_edit_body_inp")
+    assert editor_a.input_value() == editor_b.input_value() == "【用户A写入的第1章正文】"
 
-    # 前后依次提交，验证无死锁、无 500、元数据不丢失
-    page1.locator("#rd_edit_save_btn").click()
-    page1.wait_for_timeout(300)
-    page2.locator("#rd_edit_save_btn").click()
-    page2.wait_for_timeout(500)
+    def save_first_chapter(page):
+        with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/chapter/0")) as saved:
+            page.locator("#rd_edit_save_btn").click()
+        return saved.value.status
 
-    # (1) 断言磁盘上该章内容等于后提交的 B 版修改
+    # 两个编辑器打开同一版本。A 落盘后，B 的旧稿应被拦截并可继续复制。
+    editor_a.fill("【并发冲突-A版修改】")
+    assert save_first_chapter(page1) == 200
+    editor_b.fill("【并发冲突-B版修改】")
+    assert save_first_chapter(page2) == 409
+    page2.locator("#rd_save_status", has_text="章节已有新版本").wait_for(state="visible")
+    assert editor_b.is_visible()
+    retained = editor_b.input_value()
+    assert retained == "【并发冲突-B版修改】"
+
     app_module = test_env_setup["app_module"]
     novel_path = app_module.safe_novel_path(title)
     assert novel_path and novel_path.exists(), f"小说文件不存在: {novel_path}"
+    _, disk_chapters, _ = app_module.parse_novel(novel_path, repair=False)
+    assert disk_chapters[0]["content"] == "【并发冲突-A版修改】"
+    assert disk_chapters[1]["content"] == "【用户B写入的第2章正文】"
+
+    # B 刷新核对 A 的新版本，再主动提交保留的修改。
+    page2.reload()
+    page2.locator("#rd_content .chapter-body", has_text="【并发冲突-A版修改】").wait_for()
+    page2.locator("#rd_edit_btn").click()
+    assert editor_b.input_value() == "【并发冲突-A版修改】"
+    editor_b.fill(retained)
+    assert save_first_chapter(page2) == 200
     _, disk_chapters, _ = app_module.parse_novel(novel_path, repair=False)
     assert disk_chapters[0]["content"] == "【并发冲突-B版修改】", f"磁盘正文不等于最新提交的B版: {disk_chapters[0]['content']}"
 
@@ -823,3 +841,87 @@ def test_concurrent_get_and_post_chapter_no_overwrite(live_server, test_env_setu
     # 断言：磁盘上的内容绝不是初始旧版本，而是 POST 写入的最新版本之一
     assert disk_content != "【初始正文_旧版本】", "严重缺陷：并发 GET 覆盖了 POST 保存的新正文！"
     assert "最新修改正文" in disk_content, f"磁盘内容异常: {disk_content}"
+
+
+def test_editor_delayed_load_and_save_do_not_cross_chapters(page, live_server):
+    assert page.request.post(live_server + "/api/novels/import-txt", data={
+        "title": "EditRace", "text": "第1章 A\nfirst\n第2章 B\nsecond"
+    }).ok
+    page.goto(live_server + "/#read/EditRace/0")
+    page.wait_for_load_state("networkidle")
+    result = page.evaluate("""async () => {
+        const original = api;
+        const book = readerData;
+        let release;
+        const delay = new Promise(resolve => { release = resolve; });
+        api = async (...args) => {
+          const response = await original(...args);
+          if (args[1] === 'POST') await delay;
+          return response;
+        };
+        await enterChapterEdit();
+        $('rd_edit_body_inp').value = 'edited A';
+        const pending = silentAutoSave();
+        window.confirm = () => true;
+        await gotoChapter(1);
+        release();
+        await pending;
+        api = original;
+        return book.chapters[1].content;
+    }""")
+    assert result == "second"
+    page.reload()
+    page.wait_for_load_state("networkidle")
+    assert page.evaluate("""async () => {
+        const original = ensureChapterContent;
+        let release;
+        delete readerData.chapters[1].content;
+        ensureChapterContent = () => new Promise(resolve => { release = resolve; });
+        const pending = enterChapterEdit();
+        ensureChapterContent = original;
+        await gotoChapter(0);
+        release();
+        await pending;
+        return !isEditingChapter && readerIdx === 0;
+    }""")
+
+
+def test_relock_discards_cached_and_pending_private_reader(page, live_server, test_env_setup, monkeypatch):
+    backend = test_env_setup["app_module"]
+    password = backend.hash_password("isolated-secret")
+    monkeypatch.setattr(backend, "_privacy_record", lambda cfg=None: password)
+    path = backend.NOVELS_DIR / "RelockProbe.md"
+    backend.write_novel(path, {"private": True}, [{"title": "SecretTitle", "content": "private body"}])
+    page.goto(live_server + "/#library")
+    page.wait_for_load_state("networkidle")
+    page.fill("#pv_password", "isolated-secret")
+    page.click("#pv_unlock")
+    page.locator('#pv_tbody tr[data-name="RelockProbe"] [data-act="open"]').click()
+    page.wait_for_selector("#rd_content .chapter-body")
+    page.evaluate("location.hash = 'library'")
+    page.wait_for_selector("#view-library.active")
+    page.locator("#pv_lock").click()
+    page.wait_for_function("privacyToken() === ''")
+    assert page.evaluate("readerData === null")
+    assert "private body" not in page.locator("#rd_content").text_content()
+    assert "SecretTitle" not in page.locator("#rd_toc_list").text_content()
+    page.evaluate("openReader('RelockProbe')")
+    assert not page.locator("#view-reader").is_visible()
+    page.evaluate("tk => setPrivacyToken(tk)", backend.issue_privacy_token())
+    assert page.evaluate("""async () => {
+        const original = api;
+        let release;
+        const delayed = new Promise(resolve => { release = resolve; });
+        api = async (...args) => {
+            const response = await original(...args);
+            if (args[0].includes('RelockProbe?toc')) {
+                setPrivacyToken('');
+                release();
+                await delayed;
+            }
+            return response;
+        };
+        await openReader('RelockProbe');
+        api = original;
+        return readerData === null;
+    }""")

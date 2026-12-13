@@ -474,7 +474,7 @@ function startPolling(prefix, jobId, cardId, defaultTitle, doneAction = null) {
   }
 
   try {
-    const es = new EventSource('/api/jobs/' + jobId + '/stream');
+    const es = new EventSource(withToken('/api/jobs/' + jobId + '/stream'));
     activePollingStreams[prefix] = es;
     es.onmessage = e => {
       try {
@@ -850,7 +850,7 @@ async function startRoundJob(extraInstruction = null) {
 
     if (roundEs) { roundEs.close(); roundEs = null; }
     try {
-      roundEs = new EventSource('/api/jobs/' + jobId + '/stream');
+      roundEs = new EventSource(withToken('/api/jobs/' + jobId + '/stream'));
       roundEs.onmessage = e => {
         try {
           const d = JSON.parse(e.data);

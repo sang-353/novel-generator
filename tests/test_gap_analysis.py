@@ -535,3 +535,114 @@ def test_api_generate_conflict_when_book_busy(client):
     finally:
         app.release_book(book_title)
 
+
+
+@pytest.mark.parametrize("route", ["bible", "preferences", "privacy"])
+def test_metadata_writes_blocked_during_generation(client, route):
+    create_sample_novel("busy-meta")
+    path = app_module.NOVELS_DIR / "busy-meta.md"
+    before = path.read_bytes()
+    assert app_module.acquire_book(path.stem)
+    try:
+        response = client.post(f"/api/novels/{path.stem}/{route}", json={"preferred_model": "x"})
+        assert response.status_code == 409
+        assert path.read_bytes() == before
+    finally:
+        app_module.release_book(path.stem)
+
+
+@pytest.mark.parametrize("mode", ["continuation", "rewrite"])
+def test_generation_refuses_stale_manuscript(mode, monkeypatch):
+    create_sample_novel("busy-write", extra_meta={"style_profile": {"x": "test"}})
+    path = app_module.NOVELS_DIR / "busy-write.md"
+
+    def edit_during_model_call(*args, **kwargs):
+        meta, chapters, _ = app_module.parse_novel(path)
+        chapters[0]["content"] = "newer edit"
+        app_module.write_novel(path, meta, chapters)
+        return "第4章 Generated\nresponse"
+
+    monkeypatch.setattr(app_module, "generate_text", edit_during_model_call)
+    job = app_module.new_job(mode, 1)
+    app_module.run_job_safe(job, {"mode": mode, "novel_name": path.stem, "chapter_index": 1})
+    assert job["status"] == "error"
+    assert app_module.parse_novel(path)[1][0]["content"] == "newer edit"
+    assert not app_module.book_busy(path.stem)
+
+
+@pytest.mark.parametrize("method,route", [
+    ("GET", "spec?novel_id=PrivateStudio"), ("PUT", "spec"), ("POST", "deduce"),
+    ("POST", "stage/beats"), ("POST", "stage/start"), ("POST", "stage/checkpoint"),
+    ("GET", "stage/status/mock"), ("GET", "stage/stream/mock"), ("POST", "stage/control"),
+])
+def test_private_studio_gate(client, method, route):
+    create_sample_novel("PrivateStudio", private=True)
+    client.post("/api/privacy/set", json={"new_password": "test-secret"})
+    payload = {"novel_id": "PrivateStudio", "job_id": "mock", "action": "save", "beats": []}
+    import original_studio.routes as routes
+    runner = MagicMock(novel_id="PrivateStudio", job_id="mock", stage_index=1)
+    with patch.dict(routes.ACTIVE_RUNNERS, {"mock": runner}), \
+         patch("original_studio.routes.start_stage_generation", side_effect=RuntimeError("blocked")):
+        result = client.open("/api/novel/original/" + route, method=method, json=payload)
+    assert result.status_code == 403
+    token = client.post("/api/privacy/unlock", json={"password": "test-secret"}).json["token"]
+    with patch("original_studio.routes.load_novel_spec", return_value={"ok": True}):
+        assert client.get("/api/novel/original/spec?novel_id=PrivateStudio&token=" + token).status_code == 200
+
+
+def test_private_job_gate_and_missing_target(client):
+    create_sample_novel("JobGate", private=True)
+    client.post("/api/privacy/set", json={"new_password": "test-secret"})
+    job = app_module.new_job("continuation", 1, "JobGate")
+    try:
+        url = "/api/jobs/" + job["id"]
+        assert client.get(url).status_code == 403
+        assert client.post(url + "/cancel").status_code == 403
+        with patch("app.threading.Thread.start"):
+            result = client.post("/api/generate", json={"mode": "continuation", "novel_name": "MissingBook"})
+        assert result.status_code == 404
+    finally:
+        app_module.JOBS.pop(job["id"], None)
+
+
+@pytest.mark.parametrize("raw", ["{", "[]", '{"privacy":{"salt":"partial"}}', '{"web_auth":false}'])
+def test_damaged_configuration_blocks_protected_routes(client, raw):
+    path = app_module.CONFIG_FILE
+    path.write_text(raw, encoding="utf-8")
+    assert client.get("/api/novels").status_code == 503
+    assert client.post("/api/settings", json={"providers": []}).status_code == 503
+    assert path.read_text(encoding="utf-8") == raw
+
+
+def test_failed_config_replace_preserves_previous_file(client):
+    path = app_module.CONFIG_FILE
+    before = path.read_bytes()
+    with patch("app.os.replace", side_effect=PermissionError("read-only")):
+        response = client.post("/api/settings/prompts", json={"active": "alternate"})
+    assert response.status_code == 503
+    assert path.read_bytes() == before
+
+
+def test_concurrent_config_updates_keep_both_fields(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    original = app_module.save_config
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_save(cfg):
+        if cfg.get("active_prompt_template") == "alternate":
+            started.set()
+            assert release.wait(4)
+        original(cfg)
+
+    monkeypatch.setattr(app_module, "save_config", slow_save)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(app_module.app.test_client().post, "/api/settings/prompts", json={"active": "alternate"})
+        assert started.wait(2)
+        second = pool.submit(app_module.app.test_client().post, "/api/settings", json={"active_provider": "test-update"})
+        threading.Event().wait(0.2)
+        release.set()
+        assert first.result().status_code == second.result().status_code == 200
+    cfg = app_module.load_config()
+    assert cfg["active_prompt_template"] == "alternate"
+    assert cfg["active_provider"] == "test-update"

@@ -22,7 +22,8 @@ from app import (
     parse_novel,
     release_book,
     sanitize_filename,
-    write_novel,
+    _manuscript_revision,
+    _write_generated,
 )
 
 from original_studio.models import (
@@ -586,7 +587,9 @@ class StageRunner:
             if not md_path.exists():
                 init_novel_three_layers(self.novel_id, spec.get("meta", {}).get("title", stem), spec, runtime)
 
-            meta, chapters, _ = parse_novel(md_path)
+            with lock_novel(stem):
+                revision = _manuscript_revision(md_path)
+                meta, chapters, _ = parse_novel(md_path, repair=False)
 
             for beat in beats:
                 if beat.get("is_generated"):
@@ -655,7 +658,7 @@ class StageRunner:
                     chapters.append({"title": ch_title, "content": body})
                     meta["total_words"] = sum(len(re.sub(r"\s", "", c["content"])) for c in chapters)
                     meta["updated_at"] = now_iso()
-                    write_novel(md_path, meta, chapters)
+                    revision = _write_generated(md_path, meta, chapters, revision)
 
                 # 更新故事状态与节拍标记
                 beat["is_generated"] = True

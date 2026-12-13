@@ -18,8 +18,13 @@ async function api(path, method = 'GET', body = null) {
   const authTk = webAccessToken();
   if (authTk) opt.headers['Authorization'] = 'Bearer ' + authTk;
   if (body !== null) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
+  const requestedToken = privacyToken();
   const r = await fetch(withToken(path), opt);
   const data = await r.json().catch(() => ({}));
+  if (requestedToken && requestedToken !== privacyToken() && path !== '/api/privacy/lock') {
+    throw new Error('隐私会话已结束，请重新打开');
+  }
+  if (data.locked && requestedToken) setPrivacyToken('');
   if (r.status === 401 || data.auth_required) {
     showWebAuthModal();
     const err = new Error(data.error || '需要全站访问口令');
@@ -62,7 +67,17 @@ function hideWebAuthModal() {
 function privacyToken() {
   try { return sessionStorage.getItem('privacy_token') || ''; } catch (e) { return ''; }
 }
+let privacyTimer = null;
 function setPrivacyToken(t) {
+  clearTimeout(privacyTimer);
+  if (!t) {
+    if (typeof clearPrivateReader === 'function') clearPrivateReader();
+    $('pv_tbody')?.replaceChildren();
+    if ($('pv_list_wrap')) $('pv_list_wrap').style.display = 'none';
+    if ($('pv_locked')) $('pv_locked').style.display = 'block';
+  } else {
+    privacyTimer = setTimeout(() => setPrivacyToken(''), 30 * 60 * 1000);
+  }
   try {
     if (t) sessionStorage.setItem('privacy_token', t);
     else sessionStorage.removeItem('privacy_token');

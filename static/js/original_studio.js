@@ -1388,7 +1388,7 @@
     let runnerChapterLabel = '正在写作';
 
     if (state.eventSource) state.eventSource.close();
-    const es = new EventSource(streamUrl);
+    const es = new EventSource(withToken(streamUrl));
     state.eventSource = es;
 
     es.addEventListener('init', (e) => {

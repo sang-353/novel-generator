@@ -51,7 +51,7 @@ async function ensureChapterContent(novelName, idx) {
       console.warn('Failed to load chapter', idx, e);
       throw e;
     } finally {
-      chapterFetchPromises.delete(key);
+      if (chapterFetchPromises.get(key) === p) chapterFetchPromises.delete(key);
     }
     return ch;
   })();
@@ -221,11 +221,47 @@ function syncReaderHash(name, idx, replace) {
   catch (e) { location.hash = want; }
 }
 
+let readerRequest = 0;
+function clearPrivateReader(movedName) {
+  readerRequest++;
+  if (!readerData || (!readerData.meta?.private && readerData.name !== movedName)) return;
+  readerData = null;
+  readerIdx = 0;
+  chapterFetchPromises.clear();
+  tocSelectedIndices.clear();
+  isEditingChapter = false;
+  editingChapterInitialText = '';
+  editingChapterInitialTitle = '';
+  resetEditButtons();
+  closeAssistModal();
+  closeModal('history_modal');
+  closeModal('bible_modal');
+  closeReaderPanels();
+  window.getSelection()?.removeAllRanges();
+  for (const id of ['rd_content', 'rd_toc_list', 'rd_chapter_sel', 'rd_chapter_sel_m',
+    'rd_title', 'rd_meta', 'rd_profile_body', 'rd_outline_memo_content', 'rd_assist_orig',
+    'ast_bible_chars', 'ast_stream_body', 'ast_variants_cards', 'hm_snapshots_list',
+    'bm_chars', 'sr_results_list', 'rd_loading_text']) {
+    $(id)?.replaceChildren();
+  }
+  for (const id of ['rd_toc_filter', 'rd_assist_result_text', 'rd_assist_custom_input',
+    'ast_bible_setting', 'ast_bible_conflict', 'ast_bible_tone', 'ast_ct_instruction',
+    'bm_setting', 'bm_conflict', 'bm_tone', 'sr_find_input', 'sr_replace_input']) {
+    const field = $(id);
+    if (field) field.value = '';
+  }
+  if (readerActive()) {
+    document.title = 'NovelStudio';
+    location.hash = 'library';
+  }
+}
+
 async function openReader(name, idx, opts) {
+  const requestId = ++readerRequest;
   opts = opts || {};
   setTocBatchMode(false);
   // 同一本书：只切章，不重新拉接口（目录、深层链接、生成完成回调都会走到这里）
-  if (readerData && readerData.name === name && !opts.reload) {
+  if (readerData && readerData.name === name && !opts.reload && !readerData.meta?.private && readerActive()) {
     showReaderView();
     if (typeof idx === 'number' && idx !== readerIdx) gotoChapter(idx, false);
     syncReaderHash(name, readerIdx, true);
@@ -235,6 +271,7 @@ async function openReader(name, idx, opts) {
   try {
     chapterFetchPromises.clear();
     const d = await api('/api/novels/' + encodeURIComponent(name) + '?toc=1');
+    if (requestId !== readerRequest) return;
     // 记住的章节号：只有 URL 指向的章节跟它一致时才还原章内滚动位置，
     // 这样「刷新页面」能接上原来的位置，而「明确跳到另一章」则从章首开始。
     const remembered = (() => {
@@ -242,6 +279,11 @@ async function openReader(name, idx, opts) {
       catch (e) { return null; }
     })();
     const savedOff = readSavedOffset(name);
+    if (isEditingChapter) {
+      if (isEditDirty() && !confirm('当前章节有未保存的修改，确定离开？')) return;
+      isEditingChapter = false;
+      resetEditButtons();
+    }
     readerData = d; readerIdx = 0;
     restoreReaderPos();
     if (typeof idx === 'number' && idx >= 0 && idx < d.chapters.length) readerIdx = idx;
@@ -286,6 +328,7 @@ async function openReader(name, idx, opts) {
     });
   } catch (e) {
     if (e.locked) {
+      clearPrivateReader(name);
       toast('这是一本隐私书籍，请先在书架下方解锁隐私书架');
       document.querySelector('header .nav[data-view=library]').click();
       loadPrivateShelf();
@@ -521,8 +564,9 @@ function toggleChapterEdit() {
 async function enterChapterEdit() {
   const d = readerData;
   if (!d || !d.chapters.length) return;
-  const c = d.chapters[readerIdx];
-  if (!c) return;
+  const idx = readerIdx;
+  const c = d.chapters[idx];
+  if (!c || isEditingChapter) return;
 
   if (typeof c.content !== 'string') {
     showBusy('正在拉取本章正文…');
@@ -536,6 +580,8 @@ async function enterChapterEdit() {
     }
   }
 
+  if (readerData !== d || readerIdx !== idx || d.chapters[idx] !== c ||
+      isEditingChapter || !readerActive() || typeof c.content !== 'string') return;
   isEditingChapter = true;
   editingChapterInitialTitle = c.title || chapterRealTitle(readerIdx);
   editingChapterInitialText = c.content || '';
@@ -585,7 +631,7 @@ async function enterChapterEdit() {
       showAutoSaveStatus('saving');
       clearTimeout(autoSaveTimer);
       autoSaveTimer = setTimeout(() => {
-        silentAutoSave();
+        if ($('rd_edit_body_inp') === bodyInp) silentAutoSave();
       }, 1500);
     };
     bodyInp.focus();
@@ -599,37 +645,57 @@ async function enterChapterEdit() {
   toast('已进入编辑模式，可直接修改正文；Ctrl+S 快速保存');
 }
 
-async function saveChapterEdit() {
-  if (!isEditingChapter || !readerData) return;
-  const titleInp = $('rd_edit_title_inp');
-  const bodyInp = $('rd_edit_body_inp');
-  if (!bodyInp) return;
+function saveChapterEdit() {
+  return saveEditorDraft(true);
+}
 
-  const newTitle = titleInp ? titleInp.value.trim() : '';
-  const newContent = bodyInp.value;
+async function saveEditorDraft(finish) {
   const d = readerData;
-
-  showBusy('正在保存本章修改…');
+  const idx = readerIdx;
+  const chapter = d?.chapters[idx];
+  const body = $('rd_edit_body_inp');
+  const title = $('rd_edit_title_inp');
+  if (!isEditingChapter || !chapter || !body || !title) return;
+  const isCurrentEdit = () => isEditingChapter && readerData === d && readerIdx === idx &&
+    d.chapters[idx] === chapter && $('rd_edit_body_inp') === body;
+  if (body.pendingSave) {
+    try { await body.pendingSave; } catch (e) { return; }
+    if (!isCurrentEdit() || body.pendingSave) return;
+  }
+  const content = body.value;
+  const newTitle = title.value.trim() || chapter.title;
+  if (finish) showBusy('正在保存本章修改…');
   try {
-    const res = await api('/api/novels/' + encodeURIComponent(d.name) + '/chapter/' + readerIdx, 'POST', {
-      title: newTitle,
-      content: newContent
-    });
-    if (res && res.ok) {
-      d.chapters[readerIdx].title = res.title || newTitle;
-      d.chapters[readerIdx].content = res.content || newContent;
-      d.chapters[readerIdx].words = res.words;
-      if (typeof res.total_words === 'number') d.words = res.total_words;
-
+    if (content !== chapter.content || newTitle !== chapter.title) {
+      body.pendingSave = api('/api/novels/' + encodeURIComponent(d.name) + '/chapter/' + idx, 'POST', {
+        title: newTitle, content, expected_content: chapter.content,
+        expected_title: chapter.title, chapter_order_revision: d.chapter_order_revision
+      });
+      const res = await body.pendingSave;
+      if (!res.ok || readerData !== d || d.chapters[idx] !== chapter) return;
+      Object.assign(chapter, { title: res.title, content: res.content, words: res.words });
+      d.words = res.total_words;
+      d.chapter_order_revision = res.chapter_order_revision;
+    }
+    if (!isCurrentEdit()) return;
+    editingChapterInitialText = content;
+    editingChapterInitialTitle = newTitle;
+    if (body.value !== content || (title.value.trim() || newTitle) !== newTitle) return;
+    showAutoSaveStatus('saved');
+    if (finish) {
       isEditingChapter = false;
       resetEditButtons();
       renderReader();
-      toast('已保存修改并自动生成快照备份！');
+      toast('已保存修改');
     }
   } catch (e) {
-    toast('保存失败：' + e.message);
+    if (!isCurrentEdit()) return;
+    const message = e.message.includes('生成中') ? '生成中，暂时无法保存' : e.message;
+    showAutoSaveStatus('error', '⚠️ ' + message);
+    if (finish) toast('保存失败：' + message);
   } finally {
-    showBusy(null);
+    body.pendingSave = null;
+    if (finish) showBusy(null);
   }
 }
 
@@ -654,34 +720,8 @@ function showAutoSaveStatus(status, text) {
   }
 }
 
-async function silentAutoSave() {
-  if (!isEditingChapter || !readerData) return;
-  const bodyInp = $('rd_edit_body_inp');
-  const titleInp = $('rd_edit_title_inp');
-  if (!bodyInp) return;
-  const newContent = bodyInp.value;
-  const newTitle = titleInp ? titleInp.value.trim() : '';
-  const d = readerData;
-
-  try {
-    const res = await api('/api/novels/' + encodeURIComponent(d.name) + '/chapter/' + readerIdx, 'POST', {
-      title: newTitle,
-      content: newContent
-    });
-    if (res && res.ok) {
-      d.chapters[readerIdx].title = res.title || newTitle;
-      d.chapters[readerIdx].content = res.content || newContent;
-      d.chapters[readerIdx].words = res.words;
-      if (typeof res.total_words === 'number') d.words = res.total_words;
-      showAutoSaveStatus('saved');
-    }
-  } catch (e) {
-    if (e.status === 409 || (e.message && e.message.includes('生成中'))) {
-      showAutoSaveStatus('error', '⚠️ 生成中，暂时无法保存');
-    } else {
-      showAutoSaveStatus('error', '⚠️ 自动保存出错');
-    }
-  }
+function silentAutoSave() {
+  return saveEditorDraft(false);
 }
 
 function cancelChapterEdit() {
@@ -758,22 +798,24 @@ function renderToc(filterText) {
   const q = (filterText || '').trim();
   if (tocMode === 'search') return;
 
-  const volumes = {};
+  const volumes = [];
   d.chapters.forEach((c, i) => {
     const vol = (c.volume || '正文').trim();
-    if (!volumes[vol]) volumes[vol] = [];
-    volumes[vol].push({ ch: c, idx: i });
+    let group = volumes[volumes.length - 1];
+    if (!group || group.name !== vol) {
+      group = { name: vol, items: [] };
+      volumes.push(group);
+    }
+    group.items.push({ ch: c, idx: i });
   });
 
-  const volNames = Object.keys(volumes);
   let html = '';
 
-  volNames.forEach(volName => {
-    const items = volumes[volName];
+  volumes.forEach(({ name: volName, items }) => {
     const filteredItems = q ? items.filter(it => (chapterRealTitle(it.idx) || '').includes(q)) : items;
     if (filteredItems.length === 0) return;
 
-    if (volNames.length > 1 || volName !== '正文') {
+    if (volumes.length > 1 || volName !== '正文') {
       html += `<div class="toc-vol-header"><span class="toc-vol-title">📖 ${escapeHtml(volName)}</span><span class="toc-vol-count">${items.length} 章</span></div>`;
     }
 
@@ -866,27 +908,16 @@ function renderToc(filterText) {
 async function reorderChapterItem(fromIdx, toIdx) {
   const d = readerData;
   if (!d || !d.chapters) return;
-  const item = d.chapters.splice(fromIdx, 1)[0];
-  d.chapters.splice(toIdx, 0, item);
-
-  if (readerIdx === fromIdx) {
-    readerIdx = toIdx;
-  } else if (fromIdx < readerIdx && toIdx >= readerIdx) {
-    readerIdx--;
-  } else if (fromIdx > readerIdx && toIdx <= readerIdx) {
-    readerIdx++;
-  }
-
-  renderToc($('rd_toc_filter') ? $('rd_toc_filter').value : '');
-  renderChapter();
-
+  if (isEditingChapter) { toast('请先结束当前章节编辑，再调整顺序'); return; }
+  const order = d.chapters.map((_, index) => index);
+  order.splice(fromIdx, 1);
+  order.splice(toIdx, 0, fromIdx);
   try {
-    const order = d.chapters.map((c, i) => ({
-      index: i,
-      volume: c.volume || '正文',
-      title: c.title
-    }));
-    await api('/api/novels/' + encodeURIComponent(d.name) + '/reorder-chapters', 'POST', { order });
+    await api('/api/novels/' + encodeURIComponent(d.name) + '/reorder-chapters', 'POST', {
+      order, chapter_order_revision: d.chapter_order_revision
+    });
+    if (readerData !== d) return;
+    await openReader(d.name, order.indexOf(readerIdx), { reload: true });
     toast('已调整章节顺序');
   } catch (e) {
     toast('保存章节顺序失败：' + e.message);
@@ -1221,6 +1252,7 @@ on('rd_bible_btn_m', openReaderBibleModal);
 
 // ==================== P1: 划词 AI 辅助精修 ====================
 let activeSelectionSnippet = '';
+let assistSource = null;
 let activeAssistType = 'expand';
 let activeAssistStyle = '幽默风趣';
 
@@ -1230,6 +1262,9 @@ function hideSelectionToolbar() {
 }
 
 function closeAssistModal() {
+  assistSource = null;
+  activeSelectionSnippet = '';
+  if ($('rd_assist_run_btn')) $('rd_assist_run_btn').disabled = false;
   const modal = $('rd_assist_modal');
   if (modal) modal.style.display = 'none';
   const mask = $('rd_mask');
@@ -1241,7 +1276,10 @@ async function runAssist() {
   if (!readerData || !activeSelectionSnippet) return;
   const ch = readerData.chapters && readerData.chapters[readerIdx];
   const fullContent = (ch && ch.content) || '';
-  const idx = fullContent.indexOf(activeSelectionSnippet);
+  const source = { chapter: ch, content: fullContent, snippet: activeSelectionSnippet };
+  assistSource = source;
+  const first = fullContent.indexOf(activeSelectionSnippet);
+  const idx = first === fullContent.lastIndexOf(activeSelectionSnippet) ? first : -1;
   const contextBefore = idx !== -1 ? fullContent.slice(Math.max(0, idx - 800), idx) : '';
   const contextAfter = idx !== -1 ? fullContent.slice(idx + activeSelectionSnippet.length, idx + activeSelectionSnippet.length + 800) : '';
 
@@ -1264,6 +1302,7 @@ async function runAssist() {
 
   try {
     const res = await api('/api/novels/' + encodeURIComponent(readerData.name) + '/selection-assist', 'POST', payload);
+    if (source !== assistSource) return;
     if (loading) loading.style.display = 'none';
     if (runBtn) runBtn.disabled = false;
     if (res && res.ok && res.result) {
@@ -1275,6 +1314,7 @@ async function runAssist() {
       toast('未能生成精修结果');
     }
   } catch (e) {
+    if (source !== assistSource) return;
     if (loading) loading.style.display = 'none';
     if (runBtn) runBtn.disabled = false;
     toast('精修失败：' + e.message);
@@ -1433,26 +1473,19 @@ function initSelectionAssist() {
       const newText = $('rd_assist_result_text') ? $('rd_assist_result_text').value.trim() : '';
       if (!newText) { toast('精修文本不能为空'); return; }
 
-      if (isEditingChapter) {
-        const inp = $('rd_edit_input');
-        if (inp && inp.value.includes(activeSelectionSnippet)) {
-          inp.value = inp.value.replace(activeSelectionSnippet, newText);
-          updateWordCount(inp.value.replace(/\s/g, '').length);
-          closeAssistModal();
-          toast('✅ 已在编辑框中替换原句！');
-          return;
-        }
-      }
-
-      const ch = readerData.chapters && readerData.chapters[readerIdx];
-      if (!ch) return;
-
-      if (!ch.content.includes(activeSelectionSnippet)) {
-        toast('未在正文中找到原句（可能已被修改），请手动复制');
+      const source = assistSource;
+      const ch = readerData.chapters[readerIdx];
+      if (isEditingChapter || !source || source.chapter !== ch || source.content !== ch?.content ||
+          source.snippet !== activeSelectionSnippet) {
+        toast('章节或选区已变化，请手动复制精修结果');
         return;
       }
-
-      const updatedContent = ch.content.replace(activeSelectionSnippet, newText);
+      const start = ch.content.indexOf(source.snippet);
+      if (start < 0 || start !== ch.content.lastIndexOf(source.snippet)) {
+        toast('无法唯一定位原句，请手动复制精修结果');
+        return;
+      }
+      const updatedContent = ch.content.slice(0, start) + newText + ch.content.slice(start + source.snippet.length);
       const btn = $('rd_assist_apply_btn');
       btn.disabled = true;
       btn.textContent = '保存中…';
@@ -1460,14 +1493,17 @@ function initSelectionAssist() {
       try {
         const res = await api('/api/novels/' + encodeURIComponent(readerData.name) + '/chapter/' + readerIdx, 'POST', {
           title: ch.title,
-          content: updatedContent
+          content: updatedContent, expected_content: source.content,
+          expected_title: ch.title, chapter_order_revision: readerData.chapter_order_revision
         });
         btn.disabled = false;
         btn.textContent = '✅ 替换原句并保存';
         if (res && res.ok) {
           ch.content = res.content || updatedContent;
           ch.words = typeof res.words === 'number' ? res.words : ch.content.replace(/\s/g, '').length;
-          if (typeof res.book_words === 'number') readerData.words = res.book_words;
+          if (source !== assistSource || readerData?.chapters[readerIdx] !== ch) return;
+          readerData.words = res.total_words;
+          readerData.chapter_order_revision = res.chapter_order_revision;
           closeAssistModal();
           renderChapter();
           toast('已就地替换并保存！');
@@ -1550,22 +1586,34 @@ function initStudioPanels() {
   if (addChBtn) {
     addChBtn.onclick = () => {
       if (!readerData) return;
-      const chNum = (readerData.chapters ? readerData.chapters.length : 0) + 1;
+      if (isEditingChapter) { toast('请先保存或退出当前编辑'); return; }
+      const d = readerData;
+      const chNum = d.chapters.length + 1;
       showInlineTocInput({
         title: '✨ 新增章节',
         defaultValue: `第${chNum}章 `,
         placeholder: '输入新章节标题…',
-        onConfirm: newTitle => {
-          readerData.chapters.push({
-            title: newTitle.trim(),
-            content: '',
-            volume: '正文',
-            words: 0
-          });
-          renderToc();
-          gotoChapter(readerData.chapters.length - 1, false);
-          enterChapterEdit();
-          toast('已新增章节，请开始创作！');
+        onConfirm: async newTitle => {
+          if (readerData !== d || isEditingChapter || addChBtn.disabled) return;
+          addChBtn.disabled = true;
+          try {
+            const result = await api('/api/novels/' + encodeURIComponent(d.name) + '/chapters/append', 'POST', {
+              title: newTitle.trim(), chapter_order_revision: d.chapter_order_revision
+            });
+            if (readerData !== d) return;
+            d.chapters.push({ ...result.chapter, words: 0 });
+            d.chapter_order_revision = result.chapter_order_revision;
+            if (!readerActive() || isEditingChapter) return;
+            readerIdx = result.index;
+            tocMode = 'toc';
+            renderReader();
+            syncReaderHash(d.name, readerIdx, true);
+            await enterChapterEdit();
+          } catch (e) {
+            toast('新增章节失败：' + e.message);
+          } finally {
+            addChBtn.disabled = false;
+          }
         }
       });
     };
@@ -1574,25 +1622,28 @@ function initStudioPanels() {
   const addVolBtn = $('rd_toc_add_vol_btn');
   if (addVolBtn) {
     addVolBtn.onclick = () => {
-      if (!readerData) return;
+      const d = readerData;
+      const idx = readerIdx;
+      if (!d || !d.chapters[idx]) return;
+      const revision = d.chapter_order_revision;
       showInlineTocInput({
         title: '📑 新建分卷',
         defaultValue: '第二卷 ',
         placeholder: '例如：第二卷 龙争虎斗…',
         onConfirm: async volTitle => {
-          if (readerData.chapters && readerData.chapters[readerIdx]) {
-            readerData.chapters[readerIdx].volume = volTitle.trim();
+          if (readerData !== d) return;
+          const volume = volTitle.trim();
+          const order = d.chapters.map((_, i) => i === idx ? { index: i, volume } : { index: i });
+          try {
+            const result = await api('/api/novels/' + encodeURIComponent(d.name) + '/reorder-chapters', 'POST', {
+              order, chapter_order_revision: revision
+            });
+            if (readerData !== d) return;
+            d.chapter_order_revision = result.chapter_order_revision;
+            d.chapters[idx].volume = volume;
             renderToc();
-            toast(`已将当前第 ${readerIdx + 1} 章划分至【${volTitle.trim()}】`);
-            try {
-              const order = readerData.chapters.map((c, i) => ({
-                index: i,
-                volume: c.volume || '正文',
-                title: c.title
-              }));
-              await api('/api/novels/' + encodeURIComponent(readerData.name) + '/reorder-chapters', 'POST', { order });
-            } catch (e) {}
-          }
+            toast(`已将第 ${idx + 1} 章划分至【${volume}】`);
+          } catch (e) { toast('保存分卷失败：' + e.message); }
         }
       });
     };
@@ -1918,7 +1969,12 @@ function collectStudioBibleChars() {
 }
 
 async function runSearchReplace(previewOnly = true) {
-  if (!readerData) return;
+  const d = readerData;
+  if (!d) return;
+  if (!previewOnly && isEditingChapter) {
+    toast('请先保存或退出章节编辑，再执行全书替换');
+    return;
+  }
   const findText = $('sr_find_input') ? $('sr_find_input').value.trim() : '';
   const replaceText = $('sr_replace_input') ? $('sr_replace_input').value : '';
   const caseSensitive = $('sr_case_sensitive') ? $('sr_case_sensitive').checked : false;
@@ -1944,6 +2000,7 @@ async function runSearchReplace(previewOnly = true) {
       regex: isRegex,
       preview_only: previewOnly
     });
+    if (readerData !== d) return;
 
     if (res && res.ok) {
       if (statusEl) {
@@ -1969,8 +2026,21 @@ async function runSearchReplace(previewOnly = true) {
       }
       if (!previewOnly) {
         toast(`全书替换成功！共替换 ${res.total_matches} 处`);
-        await ensureChapterContent(readerData.name, readerIdx);
-        renderChapter();
+        // 旧预取请求仍持有原章节对象，替换对象后迟到的响应无法污染新缓存。
+        chapterFetchPromises.clear();
+        d.chapters = d.chapters.map(({ title, volume, words }) => ({ title, volume, words }));
+        try {
+          const toc = await api('/api/novels/' + encodeURIComponent(d.name) + '?toc=1');
+          if (readerData !== d || isEditingChapter) return;
+          chapterFetchPromises.clear();
+          Object.assign(d, toc);
+          readerIdx = Math.min(readerIdx, Math.max(0, d.chapters.length - 1));
+          const idx = readerIdx;
+          await ensureChapterContent(d.name, idx);
+          if (readerData === d && readerIdx === idx && !isEditingChapter) renderReader();
+        } catch (e) {
+          toast('替换已保存，重新加载失败，请刷新页面');
+        }
       }
     }
   } catch (e) {
@@ -1980,7 +2050,9 @@ async function runSearchReplace(previewOnly = true) {
 }
 
 async function openChapterHistoryModal() {
-  if (!readerData) return;
+  const d = readerData;
+  const idx = readerIdx;
+  if (!d) return;
   const modal = $('history_modal');
   const listEl = $('hm_snapshots_list');
   if (!modal || !listEl) return;
@@ -1995,6 +2067,7 @@ async function openChapterHistoryModal() {
 
   try {
     const res = await api('/api/novels/' + encodeURIComponent(readerData.name) + '/chapters/' + readerIdx + '/history', 'GET');
+    if (readerData !== d || readerIdx !== idx) return;
     if (res && res.ok && res.snapshots) {
       if (!res.snapshots.length) {
         listEl.innerHTML = '<p class="mini" style="color:var(--muted);padding:14px 0;">本章尚无历史快照备份。在您每次编辑保存、AI 精修或重写时，系统将自动留存快照。</p>';
@@ -2015,16 +2088,24 @@ async function openChapterHistoryModal() {
           </div>
         `;
         card.querySelector('.snap-restore-btn').onclick = async () => {
+          if (readerData !== d || readerIdx !== idx || isEditingChapter) {
+            toast('请结束编辑并重新打开目标章节的历史记录');
+            return;
+          }
           if (!confirm(`确定要将第 ${readerIdx + 1} 章还原到 ${s.ts} 的快照吗？当前内容会自动生成新备份。`)) return;
           try {
             const restoreRes = await api('/api/novels/' + encodeURIComponent(readerData.name) + '/chapters/' + readerIdx + '/restore-snapshot', 'POST', {
               snapshot_id: s.id
             });
+            if (readerData !== d || readerIdx !== idx) return;
             if (restoreRes && restoreRes.ok) {
+              d.chapter_order_revision = restoreRes.chapter_order_revision;
+              d.words = restoreRes.total_words;
+              readerData.chapters[readerIdx].title = restoreRes.title;
               readerData.chapters[readerIdx].content = restoreRes.content;
               readerData.chapters[readerIdx].words = restoreRes.words;
-              modal.style.display = 'none';
-              renderChapter();
+              closeModal('history_modal');
+              renderReader();
               toast('已成功还原至历史快照！');
             }
           } catch (err) {
@@ -2084,10 +2165,12 @@ function subscribeAstStream(jobId) {
   const streamCh = $('ast_stream_ch');
   const wordsEl = $('ast_stream_words');
 
-  const es = new EventSource('/api/jobs/' + jobId + '/stream');
+  const d = readerData;
+  const es = new EventSource(withToken('/api/jobs/' + jobId + '/stream'));
   let totalChars = 0;
 
   es.onmessage = (event) => {
+    if (readerData !== d) { es.close(); return; }
     try {
       const data = JSON.parse(event.data);
       if (data.type === 'chunk' && data.chunk) {

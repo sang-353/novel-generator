@@ -826,3 +826,25 @@ def test_chapter_duplicate_guard():
 
 
 
+
+
+def test_frontmatter_delimiters_inside_metadata(tmp_path):
+    import app as backend
+    path = tmp_path / "metadata.md"
+    meta = {"private": True, "job_payload": {"source_text": "start---end\n---\n"}}
+    write_novel(path, meta, [{"title": "A", "content": "---"}])
+    parsed, chapters, _ = parse_novel(path)
+    assert parsed["private"] is True
+    assert parsed["job_payload"] == meta["job_payload"]
+    assert backend.read_meta_only(path)["job_payload"] == meta["job_payload"]
+    assert chapters[0]["content"] == "---"
+
+
+def test_broken_frontmatter_blocks_write(isolate_test_data_dirs):
+    import app as backend
+    path = backend.NOVELS_DIR / "damaged.md"
+    path.write_text('---\n{"private":true,\n---\n# A\nold', encoding="utf-8")
+    before = path.read_bytes()
+    response = backend.app.test_client().post("/api/novels/damaged/chapter/0", json={"content": "new"})
+    assert response.status_code == 409
+    assert path.read_bytes() == before

@@ -7,7 +7,7 @@ from typing import Any, Dict
 
 from flask import Blueprint, Response, jsonify, request
 
-from app import get_provider, sanitize_filename
+from app import _guard_private_novel, get_provider, sanitize_filename, safe_novel_path, read_meta_only, _request_token, privacy_token_valid
 from original_studio.engine import (
     ACTIVE_RUNNERS,
     apply_checkpoint_writeback,
@@ -36,6 +36,23 @@ original_studio_bp = Blueprint("original_studio", __name__, url_prefix="/api/nov
 # =========================================================================
 # 1. 设定集存取接口 (Creative Spec)
 # =========================================================================
+
+@original_studio_bp.before_request
+def _check_original_access():
+    data = request.get_json(silent=True, force=True) if request.method != "GET" else request.args
+    data = data if isinstance(data, dict) else {}
+    job_id = request.view_args.get("job_id")
+    if request.endpoint == "original_studio.api_stage_control":
+        job_id = str(data.get("job_id") or "").strip()
+    if job_id:
+        runner = get_stage_runner(job_id)
+        if runner:
+            return _guard_private_novel(runner.novel_id, data)
+        return
+    novel_id = data.get("novel_id") or data.get("name")
+    if isinstance(novel_id, str) and novel_id.strip():
+        return _guard_private_novel(sanitize_filename(novel_id), data)
+
 
 @original_studio_bp.get("/spec")
 def api_get_spec():
@@ -275,10 +292,14 @@ def api_stage_stream(job_id: str):
     if not runner:
         return jsonify({"code": 404, "error": f"未找到活跃任务流: {job_id}"}), 404
 
+    path = safe_novel_path(runner.novel_id)
+    private = path and read_meta_only(path).get("private")
+    token = _request_token()
+
     def event_stream():
         # 发送建立连接 handshake
         yield f"event: connect\ndata: {json.dumps({'job_id': job_id, 'status': 'connected'})}\n\n"
-        while True:
+        while not private or privacy_token_valid(token):
             try:
                 event_type, payload = runner.event_queue.get(timeout=1.0)
                 yield f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
