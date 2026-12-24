@@ -925,3 +925,43 @@ def test_relock_discards_cached_and_pending_private_reader(page, live_server, te
         api = original;
         return readerData === null;
     }""")
+
+
+def test_stale_reader_actions_reject_changed_directory(browser, live_server, test_env_setup):
+    backend = test_env_setup["app_module"]
+    path = backend.NOVELS_DIR / "DualDirectory.md"
+    backend.write_novel(path, {}, [{"title": s, "content": "body-" + s} for s in "ABC"])
+    url = live_server + "/api/novels/DualDirectory"
+    first, second = browser.new_page(), browser.new_page()
+    try:
+        for tab in (first, second):
+            tab.goto(live_server + "/#read/DualDirectory/0")
+            tab.wait_for_function("readerData?.chapters[0]?.content")
+        second.on("dialog", lambda dialog: dialog.accept())
+        rev = second.evaluate("readerData.chapter_order_revision")
+        first.evaluate("reorderChapterItem(0, 1)")
+        before = path.read_bytes()
+        assert [c["title"] for c in first.request.get(url).json()["chapters"]] == ["B", "A", "C"]
+
+        def conflict(selector, route):
+            with second.expect_response(url + "/" + route) as result:
+                second.locator(selector).first.evaluate("el => el.click()")
+            assert result.value.status == 409
+            assert result.value.request.post_data_json["chapter_order_revision"] == rev
+            assert path.read_bytes() == before
+
+        conflict("#rd_toc_list [data-act=del]", "chapters/delete")
+        conflict("#rd_del_chapter_m", "chapters/delete")
+        conflict("#rd_toc_realign_btn", "realign-numbers")
+        second.evaluate("setTocBatchMode(true)")
+        second.locator(".toc-item-check").first.evaluate("el => el.click()")
+        conflict("#rd_toc_batch_del", "chapters/batch-delete")
+        second.evaluate("setTocBatchMode(false)")
+        second.evaluate("openRewriteCard('DualDirectory', 0)")
+        second.fill("#rm_instruction", "keep-input")
+        conflict("#rm_start", "chapters/rewrite")
+        second.wait_for_function("document.querySelector('#rm_instruction').offsetWidth > 0")
+        assert second.input_value("#rm_instruction") == "keep-input"
+    finally:
+        first.close()
+        second.close()

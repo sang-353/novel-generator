@@ -361,7 +361,11 @@ function normalizeVariantCards(rows) {
   return cards;
 }
 
+let variantRequest = 0;
 async function runVariantsFlow(payload) {
+  const request = ++variantRequest;
+  const sourceRevision = profileSourceRevision;
+  const current = () => request === variantRequest && sourceRevision === profileSourceRevision;
   const wrap = $('ct_variants_wrap');
   const cardsBox = $('ct_variants_cards');
   if (!wrap || !cardsBox) return;
@@ -378,6 +382,7 @@ async function runVariantsFlow(payload) {
       instruction: payload.instruction || payload.extra || '顺应情节推进下章',
       provider_id: payload.provider_id
     });
+    if (!current()) return;
     const variants = normalizeVariantCards(res?.variants);
     if (!variants.length) throw new Error('未返回有效小样');
 
@@ -400,6 +405,7 @@ async function runVariantsFlow(payload) {
       const chooseBtn = card.querySelector('.variant-select-btn');
       if (chooseBtn) chooseBtn.onclick = async (e) => {
         e.stopPropagation();
+        if (!current()) return;
         chooseBtn.disabled = true;
         chooseBtn.textContent = '启动生成中…';
         const addInst = `【采纳剧情走向】：${v.title}。${v.preview}`;
@@ -414,8 +420,9 @@ async function runVariantsFlow(payload) {
       };
     });
 
-    on('ct_variants_retry_btn', () => runVariantsFlow(payload));
+    on('ct_variants_retry_btn', () => current() && runVariantsFlow(payload));
   } catch (e) {
+    if (!current()) return;
     cardsBox.innerHTML = `<div style="grid-column:1/-1;text-align:center;padding:16px;color:var(--err);">生成小样失败：${escapeHtml(e.message)}</div>`;
   }
 }
@@ -671,6 +678,7 @@ function startPolling(prefix, jobId, cardId, defaultTitle, doneAction = null) {
 let roundNovelName = null;   // 关联的小说
 let roundMode = null;        // continuation | fanfic | rewrite
 let roundProviderId = null;  // 该书所用模型 id
+let roundOrderRevision = null;
 let roundChapterIdx = null;  // 重写模式下的章节下标
 
 // 卡片要用的书籍数据：阅读器里已经拉过整本就直接复用。
@@ -770,6 +778,7 @@ async function openRewriteCard(novelName, chapterIdx) {
     if (epoch !== roundEpoch) return;
     const meta = d.meta;
     const ch = d.chapters[chapterIdx];
+    roundOrderRevision = directoryIdentity(d, chapterIdx);
     roundProviderId = meta.provider_id || null;
     $('rm_title').textContent = '重写《' + (meta.title || novelName) + '》· ' + (ch ? ch.title : '');
     $('rm_summary').textContent = '将以本章之前的内容为上下文重新生成，编号保持不变。' + (meta.model_used ? ` · 上次模型：${meta.model_used}` : '');
@@ -805,6 +814,7 @@ function cleanupRoundModalState() {
   if (roundEs) { roundEs.close(); roundEs = null; }
   roundJobId = null;
   roundNovelName = null; roundMode = null; roundChapterIdx = null;
+  roundOrderRevision = null;
 }
 
 function closeRoundModal() {
@@ -815,7 +825,12 @@ function closeRoundModal() {
 on('rm_cancel', closeRoundModal);
 on('rm_close', closeRoundModal);
 
+let roundVariantsRequest = 0;
 async function runRoundVariantsFlow() {
+  const request = ++roundVariantsRequest;
+  const epoch = roundEpoch;
+  const name = roundNovelName;
+  const current = () => request === roundVariantsRequest && epoch === roundEpoch && name === roundNovelName;
   if (!roundNovelName) { toast('请先选择要续写的小说'); return; }
   const wrap = $('rm_variants_wrap');
   const cardsBox = $('rm_variants_cards');
@@ -831,6 +846,7 @@ async function runRoundVariantsFlow() {
       instruction: $('rm_instruction').value.trim() || '继续推进剧情',
       provider_id: $('rm_provider').value
     });
+    if (!current()) return;
     const variants = normalizeVariantCards(res?.variants);
     if (!variants.length) throw new Error('未返回有效小样');
 
@@ -852,6 +868,7 @@ async function runRoundVariantsFlow() {
       const v = variants[idx];
       btn.onclick = async (e) => {
         e.stopPropagation();
+        if (!current()) return;
         btn.disabled = true;
         btn.textContent = '启动生成中…';
         const addInst = `【采纳剧情走向】：${v.title}。${v.preview}`;
@@ -860,8 +877,9 @@ async function runRoundVariantsFlow() {
       };
     });
 
-    on('rm_variants_retry_btn', () => runRoundVariantsFlow());
+    on('rm_variants_retry_btn', () => current() && runRoundVariantsFlow());
   } catch (e) {
+    if (!current()) return;
     cardsBox.innerHTML = `<div style="grid-column:1/-1;text-align:center;padding:16px;color:var(--err);">生成小样失败：${escapeHtml(e.message)}</div>`;
   }
 }
@@ -903,6 +921,7 @@ async function startRoundJob(extraInstruction = null) {
     if (roundMode === 'rewrite') {
       const r = await api('/api/novels/' + encodeURIComponent(roundNovelName) + '/chapters/rewrite', 'POST', {
         index: roundChapterIdx,
+        ...roundOrderRevision,
         per_chapter_words: parseInt($('rm_per_words').value) || 3000,
         provider_id: providerId,
         extra: $('rm_instruction').value.trim(),
@@ -1018,6 +1037,10 @@ async function startRoundJob(extraInstruction = null) {
     }, 1500);
   } catch (e) {
     if (epoch !== roundEpoch) return;
+    if (e.status === 409 && roundMode === 'rewrite') {
+      showRoundForm();
+      $('rm_summary').textContent = e.message;
+    }
     $('rm_progress_text').textContent = '失败：' + e.message;
     toast('失败：' + e.message);
     cancelBtn.style.display = 'none';

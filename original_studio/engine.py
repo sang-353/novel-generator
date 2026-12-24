@@ -24,6 +24,10 @@ from app import (
     parse_novel,
     release_book,
     sanitize_filename,
+    validate_chapter_title,
+    validate_volume_name,
+    _model_heading,
+    ensure_identities,
     _manuscript_revision,
     _write_generated,
 )
@@ -35,6 +39,7 @@ from original_studio.models import (
     get_markdown_path,
     get_spec_path,
     init_novel_three_layers,
+    RuntimeUnavailable,
     load_novel_runtime,
     load_novel_spec,
     save_novel_runtime,
@@ -47,6 +52,13 @@ from original_studio.models import (
 _RUNNER_LOCK = threading.Lock()
 ACTIVE_RUNNERS: Dict[str, "StageRunner"] = {}
 _STAGE_RESULTS = {}
+
+
+def forget_stage_results(name):
+    with _RUNNER_LOCK:
+        for key, result in list(_STAGE_RESULTS.items()):
+            if result["novel_id"] == name:
+                _STAGE_RESULTS.pop(key)
 
 
 def stage_result(job_id):
@@ -216,6 +228,10 @@ def deduce_creative_pipeline(
     )
     stages_obj = extract_json(raw_stages) or {}
     stages_list = stages_obj.get("stages") if isinstance(stages_obj, dict) and isinstance(stages_obj.get("stages"), list) else []
+
+    for index, stage in enumerate(stages_list, 1):
+        if isinstance(stage, dict):
+            stage["title"] = _model_heading(stage.get("title"), f"第 {index} 卷")
 
     # 组装完整 Spec
     raw_spec = {
@@ -391,7 +407,7 @@ def generate_stage_beats(
             clean_beats.append({
                 "chapter_offset": c_offset,
                 "global_chapter_idx": existing_chapters_count + c_offset,
-                "title": str(b.get("title") or f"第 {c_offset} 章").strip(),
+                "title": _model_heading(b.get("title"), f"第 {c_offset} 章"),
                 "beat_type": str(b.get("beat_type") or ("climax" if c_offset == expected_ch_count - 1 else "escalation")),
                 "summary": str(b.get("summary") or "").strip(),
                 "planted_clues": [str(c) for c in (b.get("planted_clues") or [])],
@@ -419,7 +435,9 @@ def save_stage_beats(novel_id, stage_index, beats, *, owner=None):
             if i in completed or i >= len(beats):
                 normalized.append(old[i])
             else:
-                normalized.append(dict(beats[i], chapter_offset=i + 1, is_generated=False))
+                if beats[i].get("title"):
+                    validate_chapter_title(beats[i]["title"])
+                normalized.append(dict(beats[i], chapter_offset=i + 1, is_generated=False, chapter_id=None, deleted=False))
         runtime["current_stage_index"] = stage_index
         runtime["current_stage_beats"] = normalized
         save_novel_runtime(novel_id, runtime)
@@ -620,6 +638,7 @@ class StageRunner:
             if not stage:
                 raise ValueError(f"找不到第 {self.stage_index} 卷")
             runtime = load_novel_runtime(self.novel_id)
+            validate_volume_name(stage["title"])
             beats = runtime["beats_by_stage"].get(str(self.stage_index), [])
             if not beats:
                 beats = generate_stage_beats(self.novel_id, self.stage_index, self.provider_id, owner=self.job_id)
@@ -648,6 +667,8 @@ class StageRunner:
                 meta, chapters, _ = parse_novel(md_path, repair=False)
 
             for offset, beat in enumerate(beats, 1):
+                if beat.get("deleted"):
+                    raise ValueError("本卷有已删除的生成章节，请先恢复快照再继续")
                 if beat.get("is_generated"):
                     continue
                 # 正文与提交标记同文件原子写入。中断后仅补做故事状态更新。
@@ -672,7 +693,7 @@ class StageRunner:
 
                 ch_offset = beat.get("chapter_offset", 1)
                 global_idx = len(chapters) + 1
-                ch_title = beat.get("title") or f"第 {global_idx} 章"
+                ch_title = validate_chapter_title(beat.get("title") or f"第 {global_idx} 章")
 
                 self.emit("chapter_start", {
                     "chapter_offset": ch_offset,
@@ -721,14 +742,18 @@ class StageRunner:
                 with lock_novel(stem):
                     self._check_cancelled()
                     meta["current_volume"] = self.stage_index
-                    meta.setdefault("stage_commits", {})[commit_key] = {"index": len(chapters), "title": ch_title}
                     chapters.append({"title": ch_title, "content": body, "volume": stage["title"]})
+                    ensure_identities(meta, chapters)
+                    cid = meta["snapshot_chapters"][str(global_idx - 1)]
+                    meta.setdefault("stage_commits", {})[commit_key] = {
+                        "index": global_idx - 1, "title": ch_title, "chapter_id": cid,
+                    }
                     meta["total_words"] = sum(len(re.sub(r"\s", "", c["content"])) for c in chapters)
                     meta["updated_at"] = now_iso()
                     revision = _write_generated(md_path, meta, chapters, revision)
 
                 # 更新故事状态与节拍标记
-                beat.update(is_generated=True, global_chapter_idx=global_idx)
+                beat.update(is_generated=True, global_chapter_idx=global_idx, chapter_id=cid)
                 new_story_state = update_story_state_after_chapter(
                     self.novel_id, ch_title, body, global_idx, self.provider_id, runtime=runtime
                 )
@@ -751,6 +776,8 @@ class StageRunner:
                     "message": f"第 {self.stage_index} 阶段全部章节生成完毕，请复盘检查点报告",
                 })
 
+        except RuntimeUnavailable as e:
+            self.emit("error", {"error": str(e)})
         except Exception as e:
             if self.is_cancelled:
                 self.emit("cancelled", {"message": "任务已取消"})
@@ -893,6 +920,7 @@ def apply_checkpoint_writeback(novel_id: str, stage_index: int, spec_modificatio
             current["anchors"].update({k: anchors[k].strip() for k in keys
                                        if isinstance(anchors.get(k), str) and anchors[k].strip()})
         else:
+            validate_volume_name(target.get("title") or "")
             spec["stages"].append(target)
         runtime = load_novel_runtime(novel_id)
         runtime["current_stage_index"] = stage_index + 1

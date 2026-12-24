@@ -10,8 +10,8 @@ async function loadTrash() {
         <span class="t">${escapeHtml(it.title)}</span>
         <span class="tag">${typeName[it.type] || it.type}</span>
         <span class="mini">${it.updated || ''}</span>
-        <button class="ghost" data-file="${escapeHtml(it.file)}" data-act="restore">恢复</button>
-        <button class="ghost" style="color:var(--err)" data-file="${escapeHtml(it.file)}" data-act="purge">彻底删除</button>
+        <button class="ghost" data-file="${escapeHtml(it.file)}" ${it.file ? '' : 'disabled title="请先解锁隐私书架"'} data-act="restore">恢复</button>
+        <button class="ghost" style="color:var(--err)" data-file="${escapeHtml(it.file)}" ${it.file ? '' : 'disabled title="请先解锁隐私书架"'} data-act="purge">彻底删除</button>
       </div>`).join('');
     box.querySelectorAll('[data-act]').forEach(btn => {
       btn.onclick = async () => {
@@ -42,9 +42,9 @@ async function loadChapterBackups() {
       <div class="trash-row">
         <span class="t">《${escapeHtml(it.novel)}》第 ${it.index + 1} 章 · ${escapeHtml(it.title || '')}</span>
         <span class="mini">${it.ts || ''}</span>
-        <button class="ghost" data-file="${escapeHtml(it.file)}" data-act="restore"
+        <button class="ghost" data-file="${escapeHtml(it.file)}" ${it.file ? '' : 'disabled title="请先解锁隐私书架"'} data-act="restore"
           ${it.can_restore === false ? 'disabled' : ''}>${escapeHtml(it.restore_blocker || '恢复')}</button>
-        <button class="ghost" style="color:var(--err)" data-file="${escapeHtml(it.file)}" data-act="purge">删除快照</button>
+        <button class="ghost" style="color:var(--err)" data-file="${escapeHtml(it.file)}" ${it.file ? '' : 'disabled title="请先解锁隐私书架"'} data-act="purge">删除快照</button>
       </div>`).join('');
     box.querySelectorAll('[data-act]').forEach(btn => {
       btn.onclick = async () => {
@@ -122,8 +122,8 @@ async function loadLibTrash() {
         <span class="t">${escapeHtml(it.title)}</span>
         <span class="tag">${typeName[it.type] || it.type}</span>
         <span class="mini">${it.updated || ''}</span>
-        <button class="ghost" data-file="${escapeHtml(it.file)}" data-act="restore">恢复</button>
-        <button class="ghost" style="color:var(--err)" data-file="${escapeHtml(it.file)}" data-act="purge">彻底删除</button>
+        <button class="ghost" data-file="${escapeHtml(it.file)}" ${it.file ? '' : 'disabled title="请先解锁隐私书架"'} data-act="restore">恢复</button>
+        <button class="ghost" style="color:var(--err)" data-file="${escapeHtml(it.file)}" ${it.file ? '' : 'disabled title="请先解锁隐私书架"'} data-act="purge">彻底删除</button>
       </div>`).join('');
     box.querySelectorAll('[data-act]').forEach(btn => {
       btn.onclick = async () => {

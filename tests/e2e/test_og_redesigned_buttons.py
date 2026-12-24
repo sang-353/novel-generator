@@ -987,3 +987,20 @@ def test_late_beats_do_not_cross_stages(page, live_server):
       await pendingBeats;
     }""")
     assert "stale-probe" not in page.locator("#beats_list").text_content()
+
+
+def test_runner_keeps_own_draft_identity(page, live_server):
+    _start_disconnected_stage(page, live_server)
+    title = page.input_value("#val_title")
+    page.evaluate("""() => {
+      loadDemo('fantasy');
+      document.getElementById('og_drafts_new_btn').click();
+      const field = document.getElementById('val_title');
+      field.value = 'Other';
+      field.dispatchEvent(new Event('input', {bubbles:true}));
+    }""")
+    assert page.input_value("#val_title") == title
+    assert page.evaluate("JSON.parse(localStorage.novel_og_studio_draft_v2).activeJobId") == "retry1"
+    page.evaluate("sources[0].handlers.cancelled({})")
+    page.evaluate("loadDemo('fantasy')")
+    assert page.input_value("#val_title") != title

@@ -1065,3 +1065,33 @@ def test_txt_import_rejects_undecodable_bytes():
     res = app.app.test_client().post("/api/novels/import-txt", data={"file": (BytesIO(b"\xff"), "bad.txt")})
     assert res.status_code == 400
     assert not (app.NOVELS_DIR / "bad.md").exists()
+
+
+@pytest.mark.parametrize("action,field,bad", [
+    ("chapter/0", "title", "A\n# X"), ("chapter/0", "title", "A\u2028B"),
+    ("chapters/append", "title", "B\r"), ("reorder-chapters", "title", "A\r# X"),
+    ("reorder-chapters", "volume", "V\n# X"), ("reorder-chapters", "volume", "V\u2029X"),
+])
+def test_heading_input_cannot_split_chapters(action, field, bad):
+    import app
+    p = app.NOVELS_DIR / "Head.md"
+    app.write_novel(p, {}, [{"title": "A", "content": "text"}])
+    before = p.read_bytes()
+    revision = app.chapter_order_revision(app.parse_novel(p)[1])
+    data = {"order": [{"index": 0, field: bad}]} if action == "reorder-chapters" else {field: bad, "content": "text"}
+    data["chapter_order_revision"] = revision
+    res = app.app.test_client().post("/api/novels/Head/" + action, json=data)
+    assert res.status_code == 400
+    assert p.read_bytes() == before
+    assert not list(app.CHAPTER_BACKUP_DIR.glob("*.json"))
+
+
+@pytest.mark.parametrize("field", ["title", "volume"])
+def test_heading_guard_at_writer(tmp_path, field):
+    import app
+    path = tmp_path / "guard.md"
+    app.write_novel(path, {}, [{"title": "OK", "content": "# user\n## 卷：text"}])
+    before = path.read_bytes()
+    with pytest.raises(ValueError):
+        app.write_novel(path, {}, [{"title": "A", "content": "x", field: "A\n# B"}])
+    assert path.read_bytes() == before

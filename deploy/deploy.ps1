@@ -64,7 +64,7 @@ New-Item -ItemType Directory -Path $stage -Force | Out-Null
 Info "打包本机文件"
 
 # 要传的：跑服务真正需要的东西
-$codeItems = @("app.py", "requirements.txt", "README.md", "static", "tests", "deploy")
+$codeItems = @("app.py", "novel_identity.py", "original_studio", "requirements.txt", "README.md", "static", "tests", "deploy")
 foreach ($item in $codeItems) {
     $src = Join-Path $root $item
     if (Test-Path $src) {

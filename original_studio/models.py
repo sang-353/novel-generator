@@ -12,6 +12,7 @@ from app import (
     lock_novel,
     now_iso,
     parse_novel,
+    read_meta_only,
     sanitize_filename,
     write_novel,
 )
@@ -199,6 +200,8 @@ def validate_runtime(data: Any) -> Dict[str, Any]:
                 "summary": str(b.get("summary") or "").strip(),
                 "planted_clues": [str(c) for c in (b.get("planted_clues") or [])],
                 "is_generated": bool(b.get("is_generated", False)),
+                "chapter_id": b.get("chapter_id"),
+                "deleted": bool(b.get("deleted")),
             })
 
     story_state = data.get("story_state") if isinstance(data.get("story_state"), dict) else {}
@@ -292,17 +295,55 @@ def save_novel_spec(novel_id: str, spec_dict: Dict[str, Any]) -> bool:
     return True
 
 
+class RuntimeUnavailable(RuntimeError):
+    pass
+
+
+def _read_runtime(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not data:
+            raise ValueError()
+        for key, kind in (("beats_by_stage", dict), ("story_state", dict), ("checkpoints", list)):
+            if key in data and not isinstance(data[key], kind):
+                raise ValueError()
+        groups = [data.get("current_stage_beats", []), *data.get("beats_by_stage", {}).values()]
+        if any(not isinstance(group, list) or any(not isinstance(b, dict) for b in group)
+               for group in groups):
+            raise ValueError()
+        return validate_runtime(data)
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
+        raise RuntimeUnavailable("运行状态损坏或不可读，已停止覆盖，请检查运行文件或恢复备份") from exc
+
+
 def load_novel_runtime(novel_id: str) -> Dict[str, Any]:
     stem = sanitize_filename(novel_id)
     p = get_runtime_path(stem)
     with lock_novel(stem):
         if not p.exists():
+            md = get_markdown_path(stem)
+            if md.exists() and read_meta_only(md).get("stage_commits"):
+                raise RuntimeUnavailable("已存在分卷记录，但运行文件缺失，请恢复备份")
             return default_runtime()
-        try:
-            with open(p, "r", encoding="utf-8") as f:
-                return validate_runtime(json.load(f))
-        except Exception:
-            return default_runtime()
+        runtime = _read_runtime(p)
+        # Markdown 与章节身份同一次提交。读取时投影到节拍，不在 GET 中回写。
+        md = get_markdown_path(stem)
+        if md.exists():
+            meta = read_meta_only(md)
+            commits = meta.get("stage_commits", {})
+            positions = {v: int(k) for k, v in meta.get("snapshot_chapters", {}).items()}
+            for stage, beats in runtime["beats_by_stage"].items():
+                for offset, beat in enumerate(beats, 1):
+                    record = commits.get(f"{stage}:{offset}", {})
+                    cid = record.get("chapter_id") or beat.get("chapter_id")
+                    if not cid:
+                        continue
+                    beat.update(chapter_id=cid, deleted=cid not in positions)
+                    if cid in positions:
+                        beat["global_chapter_idx"] = positions[cid] + 1
+                        if record.get("title"):
+                            beat["title"] = record["title"]
+        return runtime
 
 
 def save_novel_runtime(novel_id: str, runtime_dict: Dict[str, Any]) -> bool:
@@ -310,6 +351,8 @@ def save_novel_runtime(novel_id: str, runtime_dict: Dict[str, Any]) -> bool:
     stem = sanitize_filename(novel_id)
     p = get_runtime_path(stem)
     with lock_novel(stem):
+        if p.exists():
+            _read_runtime(p)
         _atomic_write_json(p, clean_runtime)
     return True
 
@@ -501,6 +544,8 @@ def save_studio_draft(payload: Dict[str, Any], draft_id: Optional[str] = None) -
         "novelId": payload.get("novelId") or title,
         "active_station": int(payload.get("active_station") or payload.get("activeStation") or 1),
         "current_stage_index": int(payload.get("current_stage_index") or payload.get("currentStageIndex") or 1),
+        "beatsByStage": payload.get("beatsByStage") if isinstance(payload.get("beatsByStage"), dict) else {},
+        "dirtyBeats": payload.get("dirtyBeats") if isinstance(payload.get("dirtyBeats"), dict) else {},
         "spec": spec,
         "created_at": existing_created_at or now,
         "updated_at": now,

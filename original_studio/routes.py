@@ -7,7 +7,7 @@ from typing import Any, Dict
 
 from flask import Blueprint, Response, jsonify, request
 
-from app import _request_int, _guard_private_novel, get_provider, sanitize_filename, safe_novel_path, read_meta_only, _request_token, privacy_token_valid
+from app import validate_volume_name, _request_int, _guard_private_novel, get_provider, sanitize_filename, safe_novel_path, read_meta_only, _request_token, privacy_token_valid
 from original_studio.engine import (
     ACTIVE_RUNNERS,
     apply_checkpoint_writeback,
@@ -23,6 +23,7 @@ from original_studio.engine import (
 from original_studio.models import (
     delete_studio_draft,
     list_studio_drafts,
+    RuntimeUnavailable,
     load_novel_runtime,
     load_novel_spec,
     load_studio_draft,
@@ -81,6 +82,10 @@ def api_save_spec():
 
     stem = sanitize_filename(novel_id)
     try:
+        if isinstance(spec_data, dict) and isinstance(spec_data.get("stages"), list):
+            for stage in spec_data["stages"]:
+                if isinstance(stage, dict) and stage.get("title"):
+                    validate_volume_name(stage["title"])
         save_novel_spec(stem, spec_data)
         return jsonify({"code": 200, "msg": "spec saved successfully", "data": {"novel_id": stem}})
     except ValueError as e:
@@ -190,6 +195,10 @@ def api_stage_beats():
         return jsonify({"code": 400, "error": "参数 novel_id 必填"}), 400
 
     stem = sanitize_filename(novel_id)
+    try:
+        load_novel_runtime(stem)
+    except RuntimeUnavailable as exc:
+        return jsonify({"code": 409, "error": str(exc)}), 409
     if action == "generate":
         provider_id = data.get("provider_id")
         try:
@@ -229,6 +238,7 @@ def api_stage_start():
 
     stem = sanitize_filename(novel_id)
     try:
+        load_novel_runtime(stem)
         runner = start_stage_generation(stem, stage_index, provider_id)
         return jsonify({
             "code": 202,
@@ -349,6 +359,10 @@ def api_stage_checkpoint():
     stem = sanitize_filename(novel_id)
     provider_id = data.get("provider_id")
 
+    try:
+        load_novel_runtime(stem)
+    except RuntimeUnavailable as exc:
+        return jsonify({"code": 409, "error": str(exc)}), 409
     if action == "evaluate":
         try:
             report = evaluate_stage_checkpoint(stem, stage_index, provider_id)

@@ -429,3 +429,65 @@ def test_backup_list_marks_unavailable_restore_targets(client):
     assert available[deleted] is True
     assert client.post(f"/api/trash/chapters/{deleted}/restore").status_code == 200
     assert client.get("/api/trash/chapters").json[0]["can_restore"] is True
+
+
+@pytest.mark.parametrize("indices", [[1.8], [True], [False], [1, -1], [1, "bad"], [1, "01"], [1, 99], [1, None]])
+def test_batch_delete_rejects_entire_invalid_request(client, indices):
+    path = app_module.NOVELS_DIR / "BatchProbe.md"
+    write_novel(path, {}, [{"title": s, "content": s} for s in "ABC"])
+    before = path.read_bytes()
+    res = client.post("/api/novels/BatchProbe/chapters/batch-delete", json={"indices": indices})
+    assert res.status_code == 400
+    assert path.read_bytes() == before
+    assert not list(app_module.CHAPTER_BACKUP_DIR.glob("*.json"))
+
+
+def test_batch_delete_accepts_decimal_strings(client):
+    path = app_module.NOVELS_DIR / "BatchValid.md"
+    write_novel(path, {}, [{"title": s, "content": s} for s in "ABC"])
+    res = client.post("/api/novels/BatchValid/chapters/batch-delete",
+                      json={"indices": ["0", "2"], "auto_realign": False})
+    assert res.status_code == 200
+    assert [c["title"] for c in parse_novel(path)[1]] == ["B"]
+
+
+@pytest.mark.parametrize("order", [
+    [1, 0, 2, 3], [0, 2, 1, 3],
+    [{"index": 0, "volume": "other"}, {"index": 1}, {"index": 2}, {"index": 3}],
+    [{"index": 0}, {"index": 1, "title": "changed"}, {"index": 2}, {"index": 3}],
+])
+def test_reorder_pins_original_region(client, order):
+    path = app_module.NOVELS_DIR / "Pinned.md"
+    write_novel(path, {"original_count": 2}, [{"title": s, "content": s} for s in "ABCD"])
+    before = path.read_bytes()
+    url = "/api/novels/Pinned/reorder-chapters"
+    assert client.post(url, json={"order": order}).status_code == 400
+    assert path.read_bytes() == before
+    assert client.post(url, json={"order": [0, 1, 3, 2]}).status_code == 200
+    assert [c["title"] for c in parse_novel(path)[1]] == list("ABDC")
+
+
+@pytest.mark.parametrize("route,data", [
+    ("chapters/delete", {"index": 0}),
+    ("chapters/batch-delete", {"indices": [0, 2]}),
+    ("chapters/rewrite", {"index": 0}),
+    ("realign-numbers", {}),
+])
+def test_directory_writes_reject_stale_before_side_effects(client, monkeypatch, route, data):
+    path = app_module.NOVELS_DIR / "Versioned.md"
+    write_novel(path, {}, [{"title": "第" + str(i) + "章", "content": str(i)} for i in (3, 4, 5)])
+    url = "/api/novels/Versioned"
+    rev = client.get(url + "?toc=1").get_json()["chapter_order_revision"]
+    assert client.post(url + "/reorder-chapters", json={"order": [1, 0, 2]}).status_code == 200
+    before = path.read_bytes()
+    started = []
+    monkeypatch.setattr(app_module, "JOBS", {})
+    monkeypatch.setattr(app_module, "ACTIVE_BOOKS", {})
+    monkeypatch.setattr(app_module.threading.Thread, "start", lambda thread: started.append(thread))
+    res = client.post(url + "/" + route, json={**data, "chapter_order_revision": rev})
+    assert res.status_code == 409 and res.get_json()["conflict"]
+    assert not started and not app_module.JOBS and not app_module.ACTIVE_BOOKS
+    assert path.read_bytes() == before
+    assert not list(app_module.CHAPTER_BACKUP_DIR.glob("*.json"))
+    current = client.get(url + "?toc=1").get_json()["chapter_order_revision"]
+    assert client.post(url + "/" + route, json={**data, "chapter_order_revision": current}).status_code == 200

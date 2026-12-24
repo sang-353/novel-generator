@@ -27,6 +27,20 @@ function setTocBatchMode(active) {
   renderToc($('rd_toc_filter') ? $('rd_toc_filter').value : '');
 }
 
+function directoryIdentity(d, idx) {
+  const identity = { book_id: d.book_id, chapter_order_revision: d.chapter_order_revision };
+  if (idx != null) identity.chapter_id = d.chapters[idx]?.chapter_id;
+  else if (d.book_id) identity.chapter_ids = d.chapters.map(c => c.chapter_id);
+  return identity;
+}
+
+function applyDirectoryIdentity(d, res) {
+  d.chapter_order_revision = res.chapter_order_revision;
+  if (!res.book_id || !res.chapter_ids) return;
+  d.book_id = res.book_id;
+  d.chapters.forEach((ch, i) => { ch.chapter_id = res.chapter_ids[i]; });
+}
+
 async function ensureChapterContent(novelName, idx) {
   if (!readerData || readerData.name !== novelName) return null;
   const ch = readerData.chapters && readerData.chapters[idx];
@@ -42,6 +56,7 @@ async function ensureChapterContent(novelName, idx) {
     try {
       const res = await api('/api/novels/' + encodeURIComponent(novelName) + '/chapter/' + idx);
       if (res && res.ok) {
+        if (ch.chapter_id && res.chapter_id !== ch.chapter_id) throw new Error('目录已更新，请刷新');
         ch.content = res.content || '';
         ch.words = typeof res.words === 'number' ? res.words : (ch.content ? ch.content.replace(/\s/g, '').length : 0);
         if (res.title) ch.title = res.title;
@@ -378,7 +393,7 @@ function renderReader() {
     sel.onchange = () => gotoChapter(parseInt(sel.value));
   });
   // 断点续跑：error / cancelled / 生成中断（stale）均可恢复
-  const canResume = meta.job_payload && (meta.status === 'error' || meta.status === 'cancelled' || (meta.status === 'generating' && stale));
+  const canResume = (meta.pending_round || meta.job_payload) && (meta.status === 'error' || meta.status === 'cancelled' || (meta.status === 'generating' && stale));
   ['rd_resume', 'rd_resume_m'].forEach(id => { const el = $(id); if (el) el.style.display = canResume ? '' : 'none'; });
   applyReaderSettings();
   renderChapter();
@@ -669,13 +684,13 @@ async function saveEditorDraft(finish) {
     if (content !== chapter.content || newTitle !== chapter.title) {
       body.pendingSave = api('/api/novels/' + encodeURIComponent(d.name) + '/chapter/' + idx, 'POST', {
         title: newTitle, content, expected_content: chapter.content,
-        expected_title: chapter.title, chapter_order_revision: d.chapter_order_revision
+        expected_title: chapter.title, ...directoryIdentity(d, idx)
       });
       const res = await body.pendingSave;
       if (!res.ok || readerData !== d || d.chapters[idx] !== chapter) return;
       Object.assign(chapter, { title: res.title, content: res.content, words: res.words });
       d.words = res.total_words;
-      d.chapter_order_revision = res.chapter_order_revision;
+      applyDirectoryIdentity(d, res);
     }
     if (!isCurrentEdit()) return;
     editingChapterInitialText = content;
@@ -798,6 +813,7 @@ function renderToc(filterText) {
   const q = (filterText || '').trim();
   if (tocMode === 'search') return;
 
+  const protectedCount = Number(d.meta.original_count || 0);
   const volumes = [];
   d.chapters.forEach((c, i) => {
     const vol = (c.volume || '正文').trim();
@@ -833,9 +849,9 @@ function renderToc(filterText) {
           </button>
           ${!tocBatchMode ? `
           <div class="toc-reorder-btns">
-            <button type="button" class="toc-reorder-btn" data-act="up" data-idx="${i}" title="上移">▲</button>
-            <button type="button" class="toc-reorder-btn" data-act="down" data-idx="${i}" title="下移">▼</button>
-            <button type="button" class="toc-reorder-btn toc-del-btn" data-act="del" data-idx="${i}" title="删除本章" aria-label="删除本章">🗑️</button>
+            <button type="button" class="toc-reorder-btn" data-act="up" data-idx="${i}" ${i <= protectedCount ? 'disabled' : ''} title="上移">▲</button>
+            <button type="button" class="toc-reorder-btn" data-act="down" data-idx="${i}" ${i < protectedCount || i === d.chapters.length - 1 ? 'disabled' : ''} title="下移">▼</button>
+            <button type="button" class="toc-reorder-btn toc-del-btn" data-act="del" data-idx="${i}" ${i < protectedCount ? 'disabled' : ''} title="删除本章" aria-label="删除本章">🗑️</button>
           </div>
           ` : ''}
           <span class="mini" style="font-size:10px;color:var(--muted);margin-left:4px;">${words.toLocaleString()}字</span>
@@ -885,7 +901,10 @@ function renderToc(filterText) {
           const name = d.name;
           const next = Math.max(0, fromIdx >= d.chapters.length - 1 ? fromIdx - 1 : fromIdx);
           try {
-            await api('/api/novels/' + encodeURIComponent(name) + '/chapters/delete', 'POST', { index: fromIdx });
+            await api('/api/novels/' + encodeURIComponent(name) + '/chapters/delete', 'POST', {
+              index: fromIdx, ...directoryIdentity(d, fromIdx)
+            });
+            if (readerData !== d) return;
             toast('已删除「' + t + '」（已备份）');
             readerData = null;
             openReader(name, next);
@@ -909,12 +928,16 @@ async function reorderChapterItem(fromIdx, toIdx) {
   const d = readerData;
   if (!d || !d.chapters) return;
   if (isEditingChapter) { toast('请先结束当前章节编辑，再调整顺序'); return; }
+  if (Math.min(fromIdx, toIdx) < Number(d.meta.original_count || 0)) {
+    toast('原作章节位置固定，不能跨越原作区域');
+    return;
+  }
   const order = d.chapters.map((_, index) => index);
   order.splice(fromIdx, 1);
   order.splice(toIdx, 0, fromIdx);
   try {
     await api('/api/novels/' + encodeURIComponent(d.name) + '/reorder-chapters', 'POST', {
-      order, chapter_order_revision: d.chapter_order_revision
+      order, ...directoryIdentity(d)
     });
     if (readerData !== d) return;
     await openReader(d.name, order.indexOf(readerIdx), { reload: true });
@@ -1079,10 +1102,10 @@ document.addEventListener('keydown', e => {
     if (!confirm('从断点继续生成？将从未完成章节重新生成。')) return;
     try {
       const meta = readerData.meta;
-      const payload = { resume_novel: readerData.name, provider_id: meta.provider_id || undefined };
-      payload.mode = meta.type === 'original' ? 'original' : meta.type;
+      const payload = { resume_novel: readerData.name, book_id: readerData.book_id, provider_id: meta.provider_id || undefined };
+      payload.mode = meta.pending_round?.mode || meta.type;
       const r = await api('/api/generate', 'POST', payload);
-      const prefix = meta.type === 'original' ? 'og' : 'ct';
+      const prefix = payload.mode === 'original' ? 'og' : 'ct';
       if (prefix === 'og') {
         const wrap = $('ast_stream_wrap');
         if (wrap) wrap.style.display = 'block';
@@ -1122,9 +1145,13 @@ document.addEventListener('keydown', e => {
     const t = chapterRealTitle(readerIdx);
     if (!confirm(`确定删除「${t}」？删除前会自动备份到「设置 → 章节备份」，可恢复。`)) return;
     const name = readerData.name;
+    const d = readerData;
     const next = Math.max(0, readerIdx - 1);
     try {
-      await api('/api/novels/' + encodeURIComponent(name) + '/chapters/delete', 'POST', { index: readerIdx });
+      await api('/api/novels/' + encodeURIComponent(name) + '/chapters/delete', 'POST', {
+        index: readerIdx, ...directoryIdentity(d, readerIdx)
+      });
+      if (readerData !== d) return;
       toast('已删除「' + t + '」（已备份）');
       closeReaderPanels();
       readerData = null;                       // 章节数已变，强制重新拉取
@@ -1498,7 +1525,7 @@ function initSelectionAssist() {
         const res = await api('/api/novels/' + encodeURIComponent(readerData.name) + '/chapter/' + readerIdx, 'POST', {
           title: ch.title,
           content: updatedContent, expected_content: source.content,
-          expected_title: ch.title, chapter_order_revision: readerData.chapter_order_revision
+          expected_title: ch.title, ...directoryIdentity(readerData, readerIdx)
         });
         btn.disabled = false;
         btn.textContent = '✅ 替换原句并保存';
@@ -1507,7 +1534,7 @@ function initSelectionAssist() {
           ch.words = typeof res.words === 'number' ? res.words : ch.content.replace(/\s/g, '').length;
           if (source !== assistSource || readerData?.chapters[readerIdx] !== ch) return;
           readerData.words = res.total_words;
-          readerData.chapter_order_revision = res.chapter_order_revision;
+          applyDirectoryIdentity(readerData, res);
           closeAssistModal();
           renderChapter();
           toast('已就地替换并保存！');
@@ -1602,11 +1629,11 @@ function initStudioPanels() {
           addChBtn.disabled = true;
           try {
             const result = await api('/api/novels/' + encodeURIComponent(d.name) + '/chapters/append', 'POST', {
-              title: newTitle.trim(), chapter_order_revision: d.chapter_order_revision
+              title: newTitle.trim(), ...directoryIdentity(d)
             });
             if (readerData !== d) return;
             d.chapters.push({ ...result.chapter, words: 0 });
-            d.chapter_order_revision = result.chapter_order_revision;
+            applyDirectoryIdentity(d, result);
             if (!readerActive() || isEditingChapter) return;
             readerIdx = result.index;
             tocMode = 'toc';
@@ -1629,7 +1656,8 @@ function initStudioPanels() {
       const d = readerData;
       const idx = readerIdx;
       if (!d || !d.chapters[idx]) return;
-      const revision = d.chapter_order_revision;
+      if (idx < Number(d.meta.original_count || 0)) return toast('不能调整原作章节的分卷');
+      const identity = directoryIdentity(d);
       showInlineTocInput({
         title: '📑 新建分卷',
         defaultValue: '第二卷 ',
@@ -1640,10 +1668,10 @@ function initStudioPanels() {
           const order = d.chapters.map((_, i) => i === idx ? { index: i, volume } : { index: i });
           try {
             const result = await api('/api/novels/' + encodeURIComponent(d.name) + '/reorder-chapters', 'POST', {
-              order, chapter_order_revision: revision
+              order, ...identity
             });
             if (readerData !== d) return;
-            d.chapter_order_revision = result.chapter_order_revision;
+            applyDirectoryIdentity(d, result);
             d.chapters[idx].volume = volume;
             renderToc();
             toast(`已将第 ${idx + 1} 章划分至【${volume}】`);
@@ -1660,7 +1688,11 @@ function initStudioPanels() {
       if (!confirm('确定自动对齐全书所有章节序号？（将消除跳号与重复，保持副标题与正文首行同步）')) return;
       const name = readerData.name;
       try {
-        const res = await api('/api/novels/' + encodeURIComponent(name) + '/realign-numbers', 'POST', {});
+        const d = readerData;
+        const res = await api('/api/novels/' + encodeURIComponent(name) + '/realign-numbers', 'POST', {
+          ...directoryIdentity(d)
+        });
+        if (readerData !== d) return;
         toast(`序号对齐完成（已修正 ${res.changed_count || 0} 处）`);
         readerData = null;
         openReader(name, readerIdx);
@@ -1728,10 +1760,13 @@ function initStudioPanels() {
       if (!confirm(`确定批量删除选中的 ${count} 个章节？删除前会自动备份到「设置 → 章节备份」，删除后将自动对齐剩余章节序号。`)) return;
       const name = readerData.name;
       try {
+        const d = readerData;
         const res = await api('/api/novels/' + encodeURIComponent(name) + '/chapters/batch-delete', 'POST', {
           indices: sortedIndices,
+          ...directoryIdentity(d),
           auto_realign: true
         });
+        if (readerData !== d) return;
         toast(`批量删除成功，已移除 ${res.deleted_count || count} 章并对齐序号（已备份）`);
         setTocBatchMode(false);
         readerData = null;
@@ -1813,7 +1848,9 @@ function initStudioPanels() {
   const variantsBox = $('ast_variants_box');
   const variantsCards = $('ast_variants_cards');
 
+  let variantRequest = 0;
   const doVariants = async () => {
+    const request = ++variantRequest;
     if (!readerData) return;
     const instruction = $('ast_ct_instruction') ? $('ast_ct_instruction').value.trim() : '';
     const book = readerData;
@@ -1831,7 +1868,7 @@ function initStudioPanels() {
         instruction: instruction,
         provider_id: $('ast_ct_provider') ? $('ast_ct_provider').value : undefined
       });
-      if (readerData !== book) return;
+      if (readerData !== book || request !== variantRequest) return;
       const variants = normalizeVariantCards(res?.variants);
       if (variants.length) {
         if (variantsCards) {
@@ -1851,6 +1888,7 @@ function initStudioPanels() {
             `;
             const choose = card.querySelector('.variant-choose-btn');
             if (choose) choose.onclick = () => {
+              if (readerData !== book || request !== variantRequest) return;
               if ($('ast_ct_instruction')) {
                 $('ast_ct_instruction').value = (instruction ? instruction + '\n' : '') + `【选用剧情走向】：${label}。${sample}`;
               }
@@ -1865,9 +1903,10 @@ function initStudioPanels() {
         if (variantsCards) variantsCards.innerHTML = '<div style="font-size:12px;color:var(--muted);text-align:center;padding:10px;">未能生成有效分支小样，请重试</div>';
       }
     } catch (e) {
+      if (readerData !== book || request !== variantRequest) return;
       if (variantsCards) variantsCards.innerHTML = `<div style="font-size:12px;color:var(--accent);text-align:center;padding:10px;">生成失败：${escapeHtml(e.message)}</div>`;
     } finally {
-      if (triggerVarBtn) {
+      if (triggerVarBtn && request === variantRequest) {
         triggerVarBtn.disabled = false;
         triggerVarBtn.textContent = '🎲 2 选 1 分支小样';
       }
@@ -1994,20 +2033,30 @@ async function runSearchReplace(previewOnly = true) {
     return;
   }
 
+  const query = { find: findText, replace: replaceText, case_sensitive: caseSensitive,
+    regex: isRegex, book_id: d.book_id };
+  const signature = JSON.stringify(query);
+  if (!previewOnly && d.replacePreview && d.replacePreview.signature !== signature) {
+    return toast('替换条件已变化，请重新预览');
+  }
   if (!previewOnly && !confirm(`确定要在全书各章节中将【${findText}】全部替换为【${replaceText}】吗？\n（系统将自动创建快照备份）`)) {
     return;
   }
 
   if (statusEl) statusEl.textContent = '正在检索全书章节…';
   try {
-    const res = await api('/api/novels/' + encodeURIComponent(readerData.name) + '/search-replace', 'POST', {
-      find: findText,
-      replace: replaceText,
-      case_sensitive: caseSensitive,
-      regex: isRegex,
-      preview_only: previewOnly
-    });
-    if (readerData !== d) return;
+    const endpoint = '/api/novels/' + encodeURIComponent(d.name) + '/search-replace';
+    const request = d.replaceRequest = {};
+    if (!previewOnly && !d.replacePreview) {
+      const preview = await api(endpoint, 'POST', { ...query, preview_only: true });
+      if (readerData !== d || d.replaceRequest !== request || isEditingChapter) return;
+      d.replacePreview = { signature, revision: preview.preview_revision };
+    }
+    if (!previewOnly && !d.replacePreview.revision) return toast('请重新预览后再执行替换');
+    const res = await api(endpoint, 'POST', { ...query, preview_only: previewOnly,
+      preview_revision: previewOnly ? undefined : d.replacePreview.revision });
+    if (readerData !== d || d.replaceRequest !== request) return;
+    d.replacePreview = previewOnly ? { signature, revision: res.preview_revision } : null;
 
     if (res && res.ok) {
       if (statusEl) {
@@ -2102,11 +2151,11 @@ async function openChapterHistoryModal() {
           if (!confirm(`确定要将第 ${readerIdx + 1} 章还原到 ${s.ts} 的快照吗？当前内容会自动生成新备份。`)) return;
           try {
             const restoreRes = await api('/api/novels/' + encodeURIComponent(readerData.name) + '/chapters/' + readerIdx + '/restore-snapshot', 'POST', {
-              snapshot_id: s.id
+              snapshot_id: s.id, ...directoryIdentity(d, idx)
             });
             if (readerData !== d || readerIdx !== idx) return;
             if (restoreRes && restoreRes.ok) {
-              d.chapter_order_revision = restoreRes.chapter_order_revision;
+              applyDirectoryIdentity(d, restoreRes);
               d.words = restoreRes.total_words;
               readerData.chapters[readerIdx].title = restoreRes.title;
               readerData.chapters[readerIdx].content = restoreRes.content;

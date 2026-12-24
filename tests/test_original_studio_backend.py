@@ -536,3 +536,67 @@ def test_replan_preserves_finished_beat(client):
     assert result.get_json()["data"]["beats"] == saved
     assert [(b["title"], b["is_generated"]) for b in saved] == [("done", True), ("after", False)]
     assert saved[0]["global_chapter_idx"] == 7 and saved[0]["summary"] == "locked"
+
+
+def test_stage_headings_reject_user_lines_and_fold_generated_lines(client):
+    name = "BeatHead"
+    spec = _sample_valid_spec()
+    save_novel_spec(name, spec)
+    with patch("original_studio.engine.chat", return_value=(json.dumps({
+            "beats": [{"title": "A\n# B"}]}), "stop")):
+        beats = generate_stage_beats(name, 1)
+    assert beats[0]["title"] == "A # B"
+    assert load_novel_runtime(name)["current_stage_beats"][0]["title"] == "A # B"
+    res = client.post("/api/novel/original/stage/beats", json={
+        "novel_id": name, "action": "save", "beats": [{"title": "A\n# B"}]})
+    assert res.status_code == 400
+    assert load_novel_runtime(name)["current_stage_beats"][0]["title"] == "A # B"
+
+
+def test_spec_rejects_multiline_volume(client):
+    spec = _sample_valid_spec()
+    spec["stages"][0]["title"] = "V\r\n# A"
+    res = client.put("/api/novel/original/spec", json={"novel_id": "VProbe", "spec": spec})
+    assert res.status_code == 400
+    assert not load_novel_spec("VProbe")
+
+
+def test_stage_links_follow_reorder_delete_restore(client):
+    from original_studio import engine
+    name = "Linked"
+    save_novel_spec(name, _sample_valid_spec())
+    engine.save_stage_beats(name, 1, [{"title":"A"},{"title":"B"}])
+    with patch.object(engine, "generate_text", return_value="sample"), patch.object(
+            engine, "chat", return_value=("{}", "stop")):
+        engine.StageRunner(name, 1)._run()
+    def first():
+        return load_novel_runtime(name)["current_stage_beats"][0]
+    url = "/api/novels/" + name
+    original = client.get(url + "?toc=1").json["chapters"][0]["chapter_id"]
+    assert first()["chapter_id"] == original
+    assert client.post(url + "/reorder-chapters", json={"order":[1,0]}).status_code == 200
+    assert first()["global_chapter_idx"] == 2
+    assert client.post(url + "/chapters/delete", json={"index":1}).status_code == 200
+    assert first()["deleted"] and first()["chapter_id"] == original
+    with patch.object(engine, "generate_text") as generate:
+        engine.StageRunner(name, 1)._run()
+        generate.assert_not_called()
+    assert load_novel_runtime(name)["status"] == "failed"
+    file = client.get("/api/trash/chapters").json[0]["file"]
+    assert client.post("/api/trash/chapters/"+file+"/restore").status_code == 200
+    assert not first()["deleted"] and first()["chapter_id"] == original
+
+
+@pytest.mark.parametrize("raw", [b"{", b"[]", b'{"status":"broken"}', b'{"beats_by_stage":{"1":"bad"}}', b'{"current_stage_beats":[42]}'])
+def test_runtime_corruption_is_not_reset(client, raw):
+    from original_studio.models import get_runtime_path
+    name = "RuntimeGuard"
+    save_novel_spec(name, _sample_valid_spec())
+    path = get_runtime_path(name)
+    path.write_bytes(raw)
+    r = client.post("/api/novel/original/stage/beats", json={
+        "action":"save", "stage_index":1, "novel_id":name, "beats":[{"title":"after"}]})
+    assert r.status_code == 409
+    assert path.read_bytes() == raw
+    assert client.post("/api/novel/original/stage/start", json={"novel_id":name}).status_code == 409
+    assert path.read_bytes() == raw

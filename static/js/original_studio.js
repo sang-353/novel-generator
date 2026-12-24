@@ -230,7 +230,11 @@
   }
 
   function syncStageBeats(reset = false) {
-    if (reset) state.beatsByStage = {};
+    if (reset) {
+      state.beatsByStage = {};
+      state.manualBeats = false;
+      state.dirtyBeats = {};
+    }
     const cached = state.beatsByStage[state.currentStageIndex];
     state.lastBeats = Array.isArray(cached) ? cached : [];
     state.beatRequest = null;
@@ -348,6 +352,7 @@
   }
 
   window.chooseTrope = function(card, silent) {
+    if (guardDraftSwitch()) return;
     if (!card) return;
     const parent = card.parentElement;
     if (parent) {
@@ -1060,6 +1065,7 @@
   };
 
   async function runChainedDeduce() {
+    if (guardDraftSwitch()) return;
     const title = safeVal('val_title').trim() || '未定名新书';
     const genre = safeVal('val_genre').trim() || '都市言情';
     const trope = safeVal('selected_trope_val').trim() || null;
@@ -1098,6 +1104,7 @@
       setTimeout(() => {
         if (state.chainedCancelled) return;
         window.closeChainedModal();
+        if (guardDraftSwitch()) return;
         syncStageBeats(true);
         fillFormWithSpec(deducedSpec);
         state.novelId = deducedSpec.meta.title;
@@ -1152,7 +1159,7 @@
     if (mask) mask.style.display = 'block';
 
     const cached = state.beatsByStage && state.beatsByStage[stIdx];
-    if (!forceRegen && Array.isArray(cached) && cached.length > 0) {
+    if (!forceRegen && Array.isArray(cached) && (cached.length || state.dirtyBeats?.[stIdx])) {
       state.lastBeats = cached;
       renderBeatList(cached);
       return;
@@ -1172,6 +1179,7 @@
       });
       if (request !== state.beatRequest) return;
       const beats = Array.isArray(res.data?.beats) ? res.data.beats : [];
+      if (state.dirtyBeats) delete state.dirtyBeats[stIdx];
       state.beatsByStage[stIdx] = beats;
       state.lastBeats = beats;
       renderBeatList(beats);
@@ -1194,35 +1202,35 @@
     const stIdx = parseInt(state.drawerStageIndex || state.currentStageIndex || '1', 10) || 1;
     const request = state.beatRequest = {};
     const edited = collectBeatsFromDrawer();
-    if (edited.length) {
-      state.beatsByStage[stIdx] = edited;
-      state.lastBeats = edited;
+    if (!edited.length) {
+      window.toast?.('节拍表不能为空，请添加章节后再保存');
+      return;
+    }
+    state.beatsByStage[stIdx] = edited;
+    state.lastBeats = edited;
+    (state.dirtyBeats ||= {})[stIdx] = true;
+    saveOgDraft();
+    try {
+      const novelId = await ensureSpecSynced();
+      if (request !== state.beatRequest) return;
+      const result = await window.api('/api/novel/original/stage/beats', 'POST', {
+        novel_id: novelId, stage_index: stIdx, action: 'save', beats: edited,
+      });
+      if (request !== state.beatRequest) return;
+      const saved = result.data?.beats;
+      if (!Array.isArray(saved) || !saved.length) throw Error('未收到已保存的节拍表');
+      state.manualBeats = true;
+      delete state.dirtyBeats[stIdx];
+      state.beatsByStage[stIdx] = saved;
+      state.lastBeats = saved;
       saveOgDraft();
+      if (state.currentStageIndex === stIdx) renderStationBeats(saved);
+      const kept = saved.filter(b => b.is_generated).length;
+      window.toast?.(`已保存第 ${stIdx} 卷节拍表` + (kept ? `，保留已生成的 ${kept} 章` : ''));
+      window.closeBeatDrawer();
+    } catch (err) {
+      if (request === state.beatRequest) window.toast?.(`节拍尚未保存：${err.message}`);
     }
-    if (edited.length) {
-      try {
-        const novelId = await ensureSpecSynced();
-        if (request !== state.beatRequest) return;
-        const result = await window.api('/api/novel/original/stage/beats', 'POST', {
-          novel_id: novelId,
-          stage_index: stIdx,
-          action: 'save',
-          beats: edited,
-        });
-        if (request !== state.beatRequest) return;
-        const saved = result.data?.beats || state.lastBeats;
-        state.beatsByStage[stIdx] = saved;
-        state.lastBeats = saved;
-        saveOgDraft();
-        if (state.currentStageIndex === stIdx) renderStationBeats(saved);
-        const kept = saved.filter(b => b.is_generated).length;
-        window.toast?.(`已保存第 ${stIdx} 卷节拍表` + (kept ? `，保留已生成的 ${kept} 章` : ''));
-      } catch (err) {
-        if (request !== state.beatRequest) return;
-        if (window.toast) window.toast(`保存节拍失败: ${err.message}`);
-      }
-    }
-    window.closeBeatDrawer();
   };
 
   window.regenerateStageBeats = async function(stageIndex) {
@@ -1240,6 +1248,7 @@
       });
       if (request !== state.beatRequest) return;
       const beats = Array.isArray(res.data?.beats) ? res.data.beats : [];
+      if (state.dirtyBeats) delete state.dirtyBeats[stIdx];
       state.beatsByStage[stIdx] = beats;
       state.lastBeats = beats;
       if (state.currentStageIndex === stIdx) renderStationBeats(beats);
@@ -1346,7 +1355,25 @@
     caret.insertAdjacentHTML('beforebegin', html);
   }
 
+  function runnerIdentity() {
+    return { title: safeVal('val_title').trim(), draftId: state.currentDraftId || null,
+      stage: state.currentStageIndex };
+  }
+
+  function matchesRunner(owner) {
+    const here = runnerIdentity();
+    return owner && here.title === owner.title && here.stage === owner.stage && here.draftId === owner.draftId;
+  }
+
+  function guardDraftSwitch() {
+    if (!state.activeJobId && !state.runnerStarting) return false;
+    window.toast?.('本卷正在写作，请先完成或取消任务再切换作品');
+    return true;
+  }
+
   function setRunnerControls(running, paused) {
+    const title = getEl('val_title');
+    if (title) title.readOnly = running;
     const pauseBtn = getEl('btn_runner_pause');
     const cancelBtn = getEl('btn_runner_cancel');
     if (pauseBtn) {
@@ -1429,7 +1456,8 @@
     removeRunnerCaret(getEl('runner_typewriter_content'));
     const view = getEl('stage_runner_view');
     if (view) view.style.display = status === 'cancelled' ? 'none' : 'block';
-    if (status === 'awaiting_review') {
+    const owner = state.runnerContext;
+    if (status === 'awaiting_review' && matchesRunner(owner)) {
       setRunnerProgress(100, '本卷完成');
       const box = getEl('box_checkpoint');
       if (box) box.style.display = 'block';
@@ -1438,7 +1466,7 @@
       clearTimeout(state.reviewTimer);
       state.reviewTimer = setTimeout(() => {
         if (!state.activeJobId && !state.runnerStarting && state.currentStageIndex === stIdx &&
-            state.novelId === novel && state.activeStation === 4) window.openCheckpointModal(stIdx);
+            state.novelId === novel && matchesRunner(owner) && state.activeStation === 4) window.openCheckpointModal(stIdx);
       }, 600);
     } else {
       const msg = status === 'failed' ? '写作失败：' + (detail || '请检查模型连接并重试') :
@@ -1584,12 +1612,17 @@
 
   window.startStageExecution = async function(stageIndex) {
     if (state.activeJobId || state.runnerStarting) return window.toast?.('本卷写作任务尚未结束');
+    if (state.dirtyBeats?.[stageIndex || state.currentStageIndex]) {
+      window.toast?.('当前卷有未保存节拍，请先确认节拍');
+      return;
+    }
     state.runnerStarting = true;
     state.retryCount = 0;
     clearTimeout(state.reviewTimer);
     state.checkpoint = null;
     const stIdx = parseInt(stageIndex || state.currentStageIndex || '1', 10) || 1;
     state.currentStageIndex = stIdx;
+    state.runnerContext = runnerIdentity();
     state.isStagePaused = false;
     state.runnerTotalChapters = 0;
 
@@ -1757,7 +1790,10 @@
         activeStation: state.activeStation,
         currentStageIndex: state.currentStageIndex,
         activeJobId: state.activeJobId || null,
+        runnerContext: state.activeJobId ? state.runnerContext : null,
         beatsByStage: state.beatsByStage || {},
+        manualBeats: !!state.manualBeats,
+        dirtyBeats: state.dirtyBeats || {},
         spec: collectSpecFromForm(),
         updatedAt: Date.now(),
       };
@@ -1774,6 +1810,8 @@
       if (!draft || typeof draft !== 'object' || !draft.spec) return false;
       state.isRestoring = true;
       state.currentDraftId = draft.draftId || null;
+      state.manualBeats = !!draft.manualBeats;
+      state.dirtyBeats = draft.dirtyBeats || {};
       state.beatsByStage = (draft.beatsByStage && typeof draft.beatsByStage === 'object') ? draft.beatsByStage : {};
       fillFormWithSpec(draft.spec);
       state.novelId = safeVal('val_title').trim() || (draft.spec.meta && draft.spec.meta.title) || draft.novelId || '';
@@ -1783,6 +1821,11 @@
       state.isRestoring = false;
       state.draftRestored = true;
       if (draft.activeJobId) {
+        state.runnerContext = draft.runnerContext || runnerIdentity();
+        if (!matchesRunner(state.runnerContext)) {
+          window.toast?.('草稿与写作任务不一致，未自动关联');
+          return true;
+        }
         state.activeJobId = draft.activeJobId;
         resumeStageStreamIfActive(draft.activeJobId, draft.currentStageIndex || 1);
       }
@@ -1795,11 +1838,11 @@
   };
 
   window.loadDemo = function(presetKey, silent) {
+    if (guardDraftSwitch()) return;
     const preset = PRESETS[presetKey];
     if (!preset) return;
     state.currentDraftId = null;
-    state.beatsByStage = {};
-    state.lastBeats = [];
+    syncStageBeats(true);
     fillFormWithSpec(preset);
     state.novelId = preset.meta.title;
     window.selectStage(1);
@@ -1960,7 +2003,16 @@
     if (!e.target.closest || !e.target.closest('#view-original')) return;
     if (e.target.id === 'st4_stage_sel') return;
     if (e.target.id === 'val_title') {
-      if (state.novelId !== e.target.value.trim()) syncStageBeats(true);
+      if (guardDraftSwitch()) {
+        e.target.value = state.runnerContext.title;
+        return;
+      }
+      if (state.novelId !== e.target.value.trim()) {
+        // 新预设没有草稿身份，未编辑的预设示例不带入新作品。
+        state.beatRequest = null;
+        state.checkpoint = null;
+        if (!state.currentDraftId && !state.manualBeats) syncStageBeats(true);
+      }
       state.novelId = e.target.value.trim();
     } else if (e.target.id === 'c1_name_badge') {
       const txt = e.target.textContent.trim();
@@ -2016,6 +2068,8 @@
     state.isRestoring = true;
     state.currentDraftId = draft.draft_id || draft.draftId || null;
     syncStageBeats(true);
+    state.beatsByStage = draft.beatsByStage || {};
+    state.dirtyBeats = draft.dirtyBeats || {};
     fillFormWithSpec(draft.spec);
     state.novelId = safeVal('val_title').trim() || (draft.spec.meta && draft.spec.meta.title) || draft.novelId || '';
     window.selectStage(draft.current_stage_index || draft.currentStageIndex || 1);
@@ -2028,6 +2082,7 @@
   }
 
   window.saveOgDraftToBox = async function(silent) {
+    if (guardDraftSwitch()) return;
     const spec = collectSpecFromForm();
     const rawTitle = safeVal('val_title').trim();
     if (spec.meta) spec.meta.title = rawTitle || '未命名草稿';
@@ -2038,11 +2093,14 @@
       novelId: rawTitle || state.novelId || '',
       active_station: state.activeStation || 1,
       current_stage_index: state.currentStageIndex || 1,
+      beatsByStage: state.beatsByStage || {},
+      dirtyBeats: state.dirtyBeats || {},
       spec: spec,
     };
     try {
       const res = await window.api('/api/novel/original/drafts', 'POST', payload);
       const saved = res && res.data;
+      if (state.activeJobId || state.runnerStarting) return;
       if (saved && saved.draft_id) {
         state.currentDraftId = saved.draft_id;
         saveOgDraft();
@@ -2124,6 +2182,7 @@
       const res = await window.api(`/api/novel/original/drafts/${encodeURIComponent(draftId)}`);
       const draft = res && res.data;
       if (!draft) throw new Error('草稿数据为空');
+      if (guardDraftSwitch()) return;
       applyDraftRecord(draft);
       window.closeOgDraftsModal();
       if (window.toast) window.toast(`已恢复草稿《${draft.title || '未命名草稿'}》`);
@@ -2133,6 +2192,7 @@
   }
 
   async function deleteDraftFromBox(draftId) {
+    if (guardDraftSwitch()) return;
     try {
       await window.api(`/api/novel/original/drafts/${encodeURIComponent(draftId)}`, 'DELETE');
       if (state.currentDraftId === draftId) {
@@ -2147,6 +2207,7 @@
   }
 
   function startBlankDraft() {
+    if (guardDraftSwitch()) return;
     state.isRestoring = true;
     state.currentDraftId = null;
     state.novelId = '';
@@ -2170,6 +2231,7 @@
     const res = await window.api('/api/novel/original/drafts', 'POST', parsed);
     const saved = res && res.data;
     if (saved) {
+      if (guardDraftSwitch()) return;
       applyDraftRecord(saved);
       await refreshDraftsModalList();
       if (window.toast) window.toast(`已导入草稿《${saved.title || '未命名草稿'}》`);
@@ -2235,6 +2297,9 @@
           summary: '',
           planted_clues: [],
         });
+        state.manualBeats = true;
+        state.beatRequest = null;
+        (state.dirtyBeats ||= {})[stIdx] = true;
         state.beatsByStage[stIdx] = cur;
         state.lastBeats = cur;
         renderBeatList(cur);
@@ -2252,6 +2317,9 @@
         const cur = collectBeatsFromDrawer();
         if (idx >= 0 && idx < cur.length) {
           cur.splice(idx, 1);
+          state.manualBeats = true;
+          state.beatRequest = null;
+          (state.dirtyBeats ||= {})[stIdx] = true;
           state.beatsByStage[stIdx] = cur;
           state.lastBeats = cur;
           renderBeatList(cur);
@@ -2261,6 +2329,9 @@
       const syncHandler = (e) => {
         const stIdx = parseInt(state.drawerStageIndex || state.currentStageIndex || '1', 10) || 1;
         const cur = collectBeatsFromDrawer();
+        state.manualBeats = true;
+        state.beatRequest = null;
+        (state.dirtyBeats ||= {})[stIdx] = true;
         state.beatsByStage[stIdx] = cur;
         state.lastBeats = cur;
         if (e.target && e.target.classList && e.target.classList.contains('og-beat-type-sel')) {

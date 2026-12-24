@@ -1155,3 +1155,24 @@ def test_import_input_during_submit_keeps_button_disabled(page, live_server):
     assert page.locator("#im_confirm_btn").is_disabled()
     page.evaluate("finishImport({ok:false, error:'retry'})")
     assert page.locator("#im_confirm_btn").is_enabled()
+
+
+def test_reorder_protected_boundary_after_reload(page, live_server, test_env_setup):
+    backend = test_env_setup["app_module"]
+    backend.write_novel(backend.NOVELS_DIR / "Boundary.md", {"original_count": 1},
+                        [{"title": s, "content": "body-" + s, "volume": "V" + s} for s in "ABC"])
+    page.goto(live_server + "/#read/Boundary/0")
+    items = page.locator("#rd_toc_list .toc-item")
+    items.first.wait_for(state="attached")
+    page.evaluate("setTocOpen(true)")
+    assert items.nth(0).locator("[data-act=down]").is_disabled()
+    assert items.nth(1).locator("[data-act=up]").is_disabled()
+    assert items.nth(1).locator("[data-act=down]").is_enabled()
+    with page.expect_response("**/reorder-chapters") as moved:
+        items.nth(1).locator("[data-act=down]").click()
+    assert moved.value.ok
+    page.reload()
+    page.wait_for_function("readerData?.chapters?.length === 3")
+    assert page.evaluate("readerData.chapters.map(c=>[c.title,c.volume])") == [[s,"V"+s] for s in "ACB"]
+    actual = page.request.get(live_server + "/api/novels/Boundary").json()["chapters"]
+    assert [c["content"] for c in actual] == ["body-" + s for s in "ACB"]
