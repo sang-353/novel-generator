@@ -1,6 +1,7 @@
 """Generation engine, Two-Stage Beat execution, Story State Memory, and SSE Runner for Original Novel Studio."""
 
 import json
+import logging
 import queue
 import re
 import threading
@@ -485,8 +486,16 @@ def update_story_state_after_chapter(
             json_mode=True,
             provider_id=provider_id,
         )
-        delta_obj = extract_json(raw_delta) or {}
+        delta_obj = extract_json(raw_delta)
+        if not isinstance(delta_obj, dict):
+            raise ValueError("invalid_delta")
+        for key in ("new_clues", "resolved_clues", "character_updates"):
+            if not isinstance(delta_obj.get(key, []), list):
+                raise ValueError("invalid_delta_list")
+        if not isinstance(delta_obj.get("summary_delta", ""), str):
+            raise ValueError("invalid_summary")
     except Exception:
+        logging.getLogger(__name__).warning("第 %s 章辅助摘要不可用，正文已保留", chapter_idx)
         delta_obj = {}
 
     delta_summary = str(delta_obj.get("summary_delta") or "").strip()
@@ -515,13 +524,13 @@ def update_story_state_after_chapter(
 
     # 更新角色账本
     for cu in delta_obj.get("character_updates") or []:
-        if isinstance(cu, dict) and cu.get("name"):
-            cname = cu["name"]
-            characters_ledger[cname] = {
-                "current_status": cu.get("current_status", ""),
-                "relationship_with_protagonist": cu.get("relationship", ""),
-                "updated_at_chapter": chapter_idx,
-            }
+        if isinstance(cu, dict) and isinstance(cu.get("name"), str) and cu["name"].strip():
+            cname = cu["name"].strip()
+            state = characters_ledger.setdefault(cname, {})
+            for key, target in (("current_status", "current_status"), ("relationship", "relationship_with_protagonist")):
+                if isinstance(cu.get(key), str) and cu[key].strip():
+                    state[target] = cu[key].strip()
+                    state["updated_at_chapter"] = chapter_idx
 
     # 更新伏笔账本
     for nc in delta_obj.get("new_clues") or []:
@@ -534,11 +543,11 @@ def update_story_state_after_chapter(
                 "resolved_at_chapter": None,
             })
 
-    resolved_keywords = [str(rc).strip() for rc in (delta_obj.get("resolved_clues") or []) if str(rc).strip()]
+    resolved_keywords = [rc.strip() for rc in delta_obj.get("resolved_clues", []) if isinstance(rc, str) and rc.strip()]
     for clue in clues_ledger:
         if clue.get("status") == "planted":
             for kw in resolved_keywords:
-                if kw in clue.get("content", ""):
+                if kw == clue.get("clue_id"):
                     clue["status"] = "revealed"
                     clue["resolved_at_chapter"] = chapter_idx
                     break

@@ -147,3 +147,59 @@ def test_live_generation_uses_memory_after_long_gap(monkeypatch):
     assert response.status_code == 200
     updated, chapters, _ = app.parse_novel(path)
     assert not app._story_material(path, updated, chapters, "continuation").story.memory.evidence
+
+
+def test_read_handle_serializes_with_commit(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    path = app.NOVELS_DIR / "并发读写.md"
+    meta, chapters = {}, [{"title": "初遇", "content": "初稿"}]
+    app.write_novel(path, meta, chapters)
+    rev = app._manuscript_revision(path)
+    opened, release, writing = Event(), Event(), Event()
+    read = app._read_frontmatter
+
+    def hold(stream):
+        opened.set()
+        assert release.wait(8)
+        return read(stream)
+
+    def write():
+        writing.set()
+        app._write_generated(path, meta, chapters + [{"title": "新章", "content": "写完"}], rev)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        monkeypatch.setattr(app, "_read_frontmatter", hold)
+        snapshot = pool.submit(app.parse_novel, path)
+        try:
+            assert opened.wait(4)
+            commit = pool.submit(write)
+            assert writing.wait(4)
+            with pytest.raises(TimeoutError):
+                commit.result(timeout=0.3)
+        finally:
+            release.set()
+        assert len(snapshot.result()[1]) == 1
+        commit.result()
+    assert [c["content"] for c in app.parse_novel(path)[1]] == ["初稿", "写完"]
+
+
+@pytest.mark.parametrize("bad", ['[{"summary_delta":"误用"}]', 'null',
+                                  '{"character_updates":[{"name":[]}],"new_clues":1}',
+                                  '{"character_updates":[{"name":["甲"]}],"resolved_clues":2}'])
+def test_bad_delta_does_not_abort_stage(monkeypatch, bad):
+    from original_studio import engine
+    from tests.test_original_studio_backend import _sample_valid_spec
+    monkeypatch.setattr("original_studio.models.NOVELS_DIR", app.NOVELS_DIR)
+    monkeypatch.setattr(engine, "NOVELS_DIR", app.NOVELS_DIR)
+    name = "异常记忆"
+    spec = _sample_valid_spec()
+    spec["meta"]["title"] = name
+    engine.save_novel_spec(name, spec)
+    engine.save_stage_beats(name, 1, [{"title":"一"}, {"title":"二"}])
+    monkeypatch.setattr(engine, "generate_text", lambda *a, **kw: "正文")
+    monkeypatch.setattr(engine, "chat", lambda *a, **kw: (bad, "stop"))
+    engine.StageRunner(name, 1)._run()
+    assert engine.load_novel_runtime(name)["status"] == "awaiting_review"
+    engine.StageRunner(name, 1)._run()
+    assert [c["title"] for c in app.parse_novel(engine.get_markdown_path(name))[1]] == ["一", "二"]

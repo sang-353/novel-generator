@@ -693,7 +693,7 @@ def parse_novel(path, repair=True):
     repair=True 时自动修正「标题被误当正文」的存量章节；返回的 chapters
     已修正，调用方可写回文件。支持分卷 (## 卷：...) 解析。
     """
-    with path.open(encoding="utf-8-sig") as stream:
+    with lock_novel(path.stem), path.open(encoding="utf-8-sig") as stream:
         meta = _read_frontmatter(stream)
         body = stream.read()
     chapters = []
