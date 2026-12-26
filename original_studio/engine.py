@@ -16,7 +16,9 @@ from app import (
     acquire_book,
     book_busy,
     chat,
-    context_from,
+    _story_material,
+    _remember_chapter,
+    compose,
     extract_json,
     generate_text,
     get_provider,
@@ -335,6 +337,21 @@ def refine_spec_field(
 # 3. 阶段章节节拍表 (Beat List) 推导
 # =========================================================================
 
+def _stage_history(novel_id):
+    """只从现稿及通过版本校验的证据构建规划素材。"""
+    path = get_markdown_path(novel_id)
+    with lock_novel(path.stem):
+        if not path.exists():
+            return "（暂无前情）"
+        meta, chapters, _ = parse_novel(path, repair=False)
+        material = _story_material(path, meta, chapters, "original")
+    view = material.story.memory
+    events = [fact.text for d in view.evidence if d.status == "complete"
+              and d.source.refs[0] not in view.gaps for fact in d.facts]
+    tail = material.chapters[-1][1][-1400:] if material.chapters else ""
+    return "\n".join(events[-24:])[-2800:] + "\n最新正文：" + tail
+
+
 def generate_stage_beats(
     novel_id: str,
     stage_index: int,
@@ -356,8 +373,7 @@ def generate_stage_beats(
     expected_ch_count = int(target_stage.get("expected_chapters") or 8)
     expected_ch_count = max(4, min(16, expected_ch_count))
 
-    story_state = runtime.get("story_state") or {}
-    rolling_summary = story_state.get("rolling_summary") or "（第一阶段，尚无前情摘要）"
+    rolling_summary = _stage_history(novel_id)
 
     sys_prompt = "你是一位专业编剧大师，精通章节节拍表（Beat Sheet）规划与节奏控制。"
     user_prompt = (
@@ -370,7 +386,8 @@ def generate_stage_beats(
         f"- 本卷核心阻力：{anchors.get('main_obstacle')}\n"
         f"- 阶段高潮/引爆点：{anchors.get('climax_hook')}\n"
         f"- 破局跳板/转折钩子：{anchors.get('transition_springboard')}\n\n"
-        f"请将本卷精准拆解为 {expected_ch_count} 章的【章节节拍表 (Beat List)】，要求按起承转合精细编排高潮与跳板，输出 JSON：\n"
+        f"请为本卷拟定 {expected_ch_count} 章的【章节节拍表 (Beat List)】，允许关系、日常与余波章节。"
+        "这些是可调整建议，后续以实际人物选择为准。输出 JSON：\n"
         "{\n"
         '  "beats": [\n'
         '    {\n'
@@ -378,7 +395,8 @@ def generate_stage_beats(
         '      "title": "第1章标题",\n'
         '      "beat_type": "setup|escalation|climax|transition",\n'
         '      "summary": "本章1-2句核心推进（主角行动、核心冲突与留下的悬念）",\n'
-        '      "planted_clues": ["本章暗埋的伏笔或细节"]\n'
+        '      "invalidated_by": ["哪些已发生的事实会使本章前提失效，无则空数组"],\n'
+        '      "planted_clues": ["可选伏笔，无则空数组"]\n'
         '    }\n'
         '  ]\n'
         "}\n"
@@ -413,14 +431,15 @@ def generate_stage_beats(
                 "summary": str(b.get("summary") or "").strip(),
                 "planted_clues": [str(c) for c in (b.get("planted_clues") or [])],
                 "is_generated": False,
+                "invalidated_by": b.get("invalidated_by", []),
             })
 
     if not clean_beats:
         raise ValueError("未生成有效节拍，请重试")
-    return save_stage_beats(novel_id, stage_index, clean_beats, owner=owner)
+    return save_stage_beats(novel_id, stage_index, clean_beats, owner=owner, automatic=True)
 
 
-def save_stage_beats(novel_id, stage_index, beats, *, owner=None):
+def save_stage_beats(novel_id, stage_index, beats, *, owner=None, automatic=False):
     """已完成节拍绑定卷号和卷内顺序，前端回传的进度不能覆盖服务端记录。"""
     with lock_novel(novel_id):
         if book_busy(novel_id) and not owner:
@@ -438,7 +457,13 @@ def save_stage_beats(novel_id, stage_index, beats, *, owner=None):
             else:
                 if beats[i].get("title"):
                     validate_chapter_title(beats[i]["title"])
-                normalized.append(dict(beats[i], chapter_offset=i + 1, is_generated=False, chapter_id=None, deleted=False))
+                same = i < len(old) and all(old[i].get(k) == beats[i].get(k)
+                                            for k in ("title", "summary", "beat_type", "planted_clues"))
+                auto = automatic or (same and old[i].get("automatic") is True)
+                conditions = beats[i].get("invalidated_by") if automatic else (
+                    old[i].get("invalidated_by") if auto else [])
+                normalized.append(dict(beats[i], chapter_offset=i + 1, automatic=auto,
+                                       invalidated_by=conditions, is_generated=False, chapter_id=None, deleted=False))
         runtime["current_stage_index"] = stage_index
         runtime["current_stage_beats"] = normalized
         save_novel_runtime(novel_id, runtime)
@@ -455,7 +480,7 @@ def update_story_state_after_chapter(
     chapter_content: str,
     chapter_idx: int,
     provider_id: Optional[str] = None,
-    *, runtime=None,
+    *, runtime=None, on_facts=None,
 ) -> Dict[str, Any]:
     """单章落盘后触发微型增量抽取，更新 rolling_summary、characters_ledger 与 clues_ledger。"""
     if runtime is None:
@@ -466,7 +491,7 @@ def update_story_state_after_chapter(
     clues_ledger = story_state.get("clues_ledger") or []
 
     prompt = (
-        f"【已有前情摘要】：\n{curr_summary[-1000:] if curr_summary else '（无）'}\n\n"
+        "以本章实际发生的事件为准，不把未来计划视为事实。\n"
         f"【最新章节正文】：\n《{chapter_title}》\n{chapter_content}\n\n"
         "请对本章发生的故事进行微型增量抽取，输出 JSON 格式：\n"
         "{\n"
@@ -475,17 +500,21 @@ def update_story_state_after_chapter(
         '    {"name": "角色名", "current_status": "最新位置/心境/负伤/变化", "relationship": "与主角关系的变动"}\n'
         '  ],\n'
         '  "new_clues": ["本章新出现的未解伏笔或秘密"],\n'
-        '  "resolved_clues": ["本章已被揭开或回收的伏笔关键词"]\n'
+        '  "resolved_clues": ["已回收的伏笔 ID"],\n'
+        '  "facts": [{"kind":"event","value":"发生的事实","evidence":"本章逐字原句","known_by":["明确知情者"]}]\n'
         "}\n"
-        "不要输出任何其他说明文字。"
+        "facts 的 kind 允许 event、character、relationship、clue。人物和关系另含 subject 与 field，"
+        "关系另含 reason，伏笔另含稳定 clue_id 和 action（open 或 resolve）。没有则给空数组。"
     )
     try:
-        raw_delta, _ = chat(
+        raw_delta, finish = chat(
             [{"role": "system", "content": "你是一位敏锐的故事连续性与伏笔分析师。"}, {"role": "user", "content": prompt}],
-            max_tokens=1500,
+            max_tokens=3200,
             json_mode=True,
             provider_id=provider_id,
         )
+        if finish == "length":
+            raise ValueError("truncated_delta")
         delta_obj = extract_json(raw_delta)
         if not isinstance(delta_obj, dict):
             raise ValueError("invalid_delta")
@@ -498,6 +527,8 @@ def update_story_state_after_chapter(
         logging.getLogger(__name__).warning("第 %s 章辅助摘要不可用，正文已保留", chapter_idx)
         delta_obj = {}
 
+    if on_facts:
+        on_facts(delta_obj.get("facts"))
     delta_summary = str(delta_obj.get("summary_delta") or "").strip()
     if delta_summary:
         if curr_summary:
@@ -675,6 +706,12 @@ class StageRunner:
                 revision = _manuscript_revision(md_path)
                 meta, chapters, _ = parse_novel(md_path, repair=False)
 
+            def remember(position, facts):
+                runtime["story_state"]["source_revision"] = meta.get("story_revision")
+                _remember_chapter(md_path, meta, chapters, revision, {"id": self.job_id},
+                                  self.provider_id, position, cancelled=self._check_cancelled,
+                                  model=lambda _: json.dumps(facts, ensure_ascii=False))
+
             for offset, beat in enumerate(beats, 1):
                 if beat.get("deleted"):
                     raise ValueError("本卷有已删除的生成章节，请先恢复快照再继续")
@@ -690,7 +727,8 @@ class StageRunner:
                         raise ValueError("已写章节与节拍不一致，请先核对目录")
                     beat.update(is_generated=True, global_chapter_idx=pos + 1)
                     update_story_state_after_chapter(stem, beat["title"], chapters[pos]["content"],
-                                                     pos + 1, self.provider_id, runtime=runtime)
+                                                     pos + 1, self.provider_id, runtime=runtime,
+                                                     on_facts=lambda facts: remember(pos, facts))
                     continue
 
                 while self.is_paused:
@@ -712,25 +750,28 @@ class StageRunner:
                     "summary": beat.get("summary"),
                 })
 
-                # 构建单章提示词
-                story_state = runtime.get("story_state") or {}
-                prev_context = context_from(chapters[-2:] if chapters else [])
+                material = _story_material(md_path, meta, chapters, "original")
                 per_words = int(spec.get("meta", {}).get("target_words_per_chapter") or 2500)
+                protagonist = spec.get("protagonist") or {}
+                direction = str(beat.get("summary") or "")
+                focus = direction + (material.chapters[-1][1][-1200:] if material.chapters else "")
+                cast = [c for c in spec.get("characters", []) if isinstance(c, dict)
+                        and c.get("name") and str(c["name"]) in focus]
+                setting = json.dumps({"世界": spec.get("worldview"), "主角": protagonist,
+                                      "相关人物": cast, "基调": spec.get("ideation", {}).get("tone")},
+                                     ensure_ascii=False)
+                task = f"请直接创作【{ch_title}】完整正文，篇幅约 {per_words} 字。不要重复标题。"
+                clues = "、".join(beat.get("planted_clues") or [])
+                if clues:
+                    direction += f"（可选伏笔：{clues}）"
 
-                user_prompt = (
-                    f"【小说世界与设定】：\n"
-                    f"题材：{spec.get('meta', {}).get('genre')}\n"
-                    f"世界观背景：{(spec.get('worldview') or {}).get('background')}\n"
-                    f"主角：{(spec.get('protagonist') or {}).get('name')} (Want: {(spec.get('protagonist') or {}).get('want')} / Need: {(spec.get('protagonist') or {}).get('need')})\n\n"
-                    f"【长篇前情提要】：\n{story_state.get('rolling_summary') or '（无前情）'}\n\n"
-                    f"【本章编写指引与节拍要求】：\n"
-                    f"本章预定标题：{ch_title}\n"
-                    f"节拍定位：{beat.get('beat_type')}\n"
-                    f"情节核心推进目标：{beat.get('summary')}\n"
-                    f"需注意/带出的伏笔：{', '.join(beat.get('planted_clues') or [])}\n\n"
-                    f"【承接上文正文片段】：\n{prev_context or '（这是全新起点章节）'}\n\n"
-                    f"请直接创作【{ch_title}】完整正文，篇幅约 {per_words} 字，要求语言生动扎实，严禁重复前文。"
-                )
+                def writing_messages(sofar):
+                    messages, self.context_usage = compose(
+                        material, ORIGINAL_SYS.replace("开头用「第X章」或「第X章 标题」作为标题行，", ""), task, author=(setting,), direction=direction,
+                        hint=clues, sofar=sofar, locked=not beat.get("automatic"),
+                        characters=tuple(str(c["name"]) for c in [protagonist, *cast] if c.get("name")),
+                        invalidated_by=beat.get("invalidated_by") or ())
+                    return messages
 
                 def on_token(token):
                     self._check_cancelled()
@@ -738,10 +779,7 @@ class StageRunner:
 
                 # 生成正文
                 body = generate_text(
-                    lambda sofar: [
-                        {"role": "system", "content": ORIGINAL_SYS},
-                        {"role": "user", "content": user_prompt + (f"\n继续写：{sofar}" if sofar else "")},
-                    ],
+                    writing_messages,
                     max_chars=int(per_words * 1.5),
                     provider_id=self.provider_id,
                     on_chunk=on_token,
@@ -764,7 +802,8 @@ class StageRunner:
                 # 更新故事状态与节拍标记
                 beat.update(is_generated=True, global_chapter_idx=global_idx, chapter_id=cid)
                 new_story_state = update_story_state_after_chapter(
-                    self.novel_id, ch_title, body, global_idx, self.provider_id, runtime=runtime
+                    self.novel_id, ch_title, body, global_idx, self.provider_id, runtime=runtime,
+                    on_facts=lambda facts: remember(global_idx - 1, facts)
                 )
                 runtime["story_state"] = new_story_state
 
@@ -858,15 +897,15 @@ def evaluate_stage_checkpoint(novel_id: str, stage_index: int, provider_id: Opti
         raise ValueError(f"未找到第 {stage_index} 阶段")
 
     anchors = curr_stage.get("anchors") or {}
-    story_state = runtime.get("story_state") or {}
+    history = _stage_history(novel_id)
 
     prompt = (
         f"作品：《{spec.get('meta', {}).get('title')}》 阶段：第 {stage_index} 卷《{curr_stage.get('title')}》\n"
         f"原设阶段目标：{anchors.get('stage_goal')}\n"
         f"原设阶段高潮：{anchors.get('climax_hook')}\n"
         f"原设破局跳板：{anchors.get('transition_springboard')}\n\n"
-        f"实际正文生成后提炼的故事全貌：\n{story_state.get('rolling_summary')}\n\n"
-        "请做阶段复盘偏差评估，并针对后续分卷大纲给出自适应调整建议，输出 JSON：\n"
+        f"现稿证据与章尾（未覆盖处勿推断）：\n{history}\n\n"
+        "请分析实际因果和人物变化，允许合理偏离原计划，做阶段复盘偏差评估，并针对后续分卷大纲给出自适应调整建议，输出 JSON：\n"
         "{\n"
         '  "goal_achievement_pct": 90,\n'
         '  "deviation_summary": "原设高潮与实际正文的契合与偏差总结 (80-150字)",\n'

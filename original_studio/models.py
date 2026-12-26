@@ -199,6 +199,9 @@ def validate_runtime(data: Any) -> Dict[str, Any]:
                 "beat_type": str(b.get("beat_type") or "setup"),
                 "summary": str(b.get("summary") or "").strip(),
                 "planted_clues": [str(c) for c in (b.get("planted_clues") or [])],
+                "automatic": b.get("automatic") is True,
+                "invalidated_by": [v for v in b["invalidated_by"] if isinstance(v, str) and v.strip()]
+                                  if isinstance(b.get("invalidated_by"), list) else [],
                 "is_generated": bool(b.get("is_generated", False)),
                 "chapter_id": b.get("chapter_id"),
                 "deleted": bool(b.get("deleted")),
@@ -206,6 +209,7 @@ def validate_runtime(data: Any) -> Dict[str, Any]:
 
     story_state = data.get("story_state") if isinstance(data.get("story_state"), dict) else {}
     normalized_story_state = {
+        "source_revision": story_state.get("source_revision"),
         "rolling_summary": str(story_state.get("rolling_summary") or "").strip(),
         "characters_ledger": story_state.get("characters_ledger") if isinstance(story_state.get("characters_ledger"), dict) else {},
         "clues_ledger": story_state.get("clues_ledger") if isinstance(story_state.get("clues_ledger"), list) else [],
@@ -348,6 +352,9 @@ def load_novel_runtime(novel_id: str) -> Dict[str, Any]:
         if md.exists():
             meta = read_meta_only(md)
             commits = meta.get("stage_commits", {})
+            if commits and (not meta.get("story_revision") or
+                            runtime["story_state"].get("source_revision") != meta["story_revision"]):
+                runtime["story_state"] = default_runtime()["story_state"]
             positions = {v: int(k) for k, v in meta.get("snapshot_chapters", {}).items()}
             for stage, beats in runtime["beats_by_stage"].items():
                 for offset, beat in enumerate(beats, 1):

@@ -203,3 +203,36 @@ def test_bad_delta_does_not_abort_stage(monkeypatch, bad):
     assert engine.load_novel_runtime(name)["status"] == "awaiting_review"
     engine.StageRunner(name, 1)._run()
     assert [c["title"] for c in app.parse_novel(engine.get_markdown_path(name))[1]] == ["一", "二"]
+
+
+def test_stage_after_edit_ignores_obsolete_runtime(monkeypatch):
+    from original_studio import engine
+    from tests.test_original_studio_backend import _sample_valid_spec
+    monkeypatch.setattr("original_studio.models.NOVELS_DIR", app.NOVELS_DIR)
+    monkeypatch.setattr(engine, "NOVELS_DIR", app.NOVELS_DIR)
+    name = "重建验证"
+    spec = _sample_valid_spec()
+    spec["meta"]["title"] = name
+    engine.save_novel_spec(name, spec)
+    engine.save_stage_beats(name, 1, [{"title": "初遇"}])
+    prompts = []
+    def generate(fn, **kwargs):
+        prompts.append(str(fn("")))
+        return "旧版事实" if len(prompts) == 1 else "续章"
+    def chat(*a, **kwargs):
+        return json.dumps({"summary_delta": "旧版摘要" if len(prompts) == 1 else "后续摘要", "facts": [
+            {"kind": "event", "value": "旧版事实", "evidence": "旧版事实", "known_by": ["甲"]}]}), "stop"
+    monkeypatch.setattr(engine, "generate_text", generate)
+    monkeypatch.setattr(engine, "chat", chat)
+    engine.StageRunner(name, 1)._run()
+    assert app.app.test_client().post("/api/novels/重建验证/chapter/0", json={"content":"改稿后正文"}).status_code == 200
+    engine.save_stage_beats(name, 1, [{"title":"初遇"}, {"title":"再见", "summary":"新计划"}])
+    engine.StageRunner(name, 1)._run()
+    assert len(prompts) == 2
+    assert "改稿后正文" in prompts[-1]
+    assert "旧版摘要" not in prompts[-1] and "旧版事实" not in prompts[-1]
+    assert "新计划" in prompts[-1]
+    assert app.FileMemoryStore(engine.get_markdown_path(name)).path.exists()
+    state = engine.load_novel_runtime(name)["story_state"]
+    assert "旧版摘要" not in state["rolling_summary"]
+    assert "后续摘要" in state["rolling_summary"]

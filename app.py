@@ -793,6 +793,8 @@ def write_novel(path, meta, chapters):
         meta["snapshot_chapters"] = {str(i): meta["snapshot_chapters"][str(i)] for i in range(len(chapters))}
     ensure_identities(meta, chapters)
     sync_stage_commits(meta, chapters)
+    if meta.get("stage_commits"):
+        meta["story_revision"] = _round_revision(meta, chapters)
     # 旧版原创工作台使用 total_words，编辑或跨模块写回时同步两种字段。
     if "total_words" in meta and meta.get("words") != meta["total_words"]:
         meta["words"] = meta["total_words"] = sum(len(re.sub(r"\s+", "", c["content"])) for c in chapters)
@@ -1850,7 +1852,9 @@ def _remember_chapter(path, meta, chapters, revision, job, provider_id, index,
             return
         services = Services(model or request, len, check, store)
         text = material.read_visible(ref)
-        for delta in extract_delta(Source(view.scope, (ref,)), text, services, view, limit=4000):
+        # Studio 复用已完成的整章抽取响应，普通续写按段分块请求。
+        limit = max(4000, len(text)) if model else 4000
+        for delta in extract_delta(Source(view.scope, (ref,)), text, services, view, limit=limit):
             view = apply_delta(view, delta)
         with lock_novel(path.stem):
             check()
