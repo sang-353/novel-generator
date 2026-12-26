@@ -31,6 +31,12 @@ from contextlib import contextmanager
 from collections import Counter, OrderedDict
 from functools import wraps
 
+from generation_core.contracts import Services, Source
+from generation_core.memory import apply_delta
+from generation_core.memory_extract import extract_delta
+from generation_core.memory_store import FileMemoryStore, MemoryUnavailable
+from generation_core.pipeline import compose, snapshot
+
 # 依赖引导：优先使用工作区 pylibs 目录中安装的依赖（pip --target 安装）
 _LIBS = Path(__file__).resolve().parent / "pylibs"
 if _LIBS.exists() and str(_LIBS) not in sys.path:
@@ -321,7 +327,7 @@ def check_web_auth():
 # ---------------------------------------------------------------------------
 # 大模型调用（OpenAI 兼容，多 provider）
 # ---------------------------------------------------------------------------
-def chat(messages, max_tokens=2000, temperature=None, json_mode=False, timeout=300, provider_id=None, provider=None, stream=False, on_chunk=None):
+def chat(messages, max_tokens=2000, temperature=None, json_mode=False, timeout=300, provider_id=None, provider=None, stream=False, on_chunk=None, *, attempts=3):
     """调用 chat/completions，返回 (content, finish_reason)。失败自动重试 3 次。
 
     provider_id：指定使用哪个大模型配置（缺省用默认 provider）。
@@ -345,7 +351,7 @@ def chat(messages, max_tokens=2000, temperature=None, json_mode=False, timeout=3
         payload["response_format"] = {"type": "json_object"}
     headers = {"Authorization": f"Bearer {provider['api_key']}", "Content-Type": "application/json"}
     last_err = None
-    for attempt in range(3):
+    for attempt in range(attempts):
         try:
             if stream and on_chunk:
                 r = requests.post(url, json=payload, headers=headers, timeout=timeout, stream=True)
@@ -388,8 +394,9 @@ def chat(messages, max_tokens=2000, temperature=None, json_mode=False, timeout=3
                 last_err = f"HTTP {r.status_code}: {r.text[:300]}"
         except requests.RequestException as e:
             last_err = str(e)
-        time.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"调用模型失败（已重试 3 次）：{last_err}")
+        if attempts > 1:
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"调用模型失败（已重试 {attempts} 次）：{last_err}")
 
 
 def generate_text(messages_fn, max_chars, max_tokens_per_call=8000, temperature=None, provider_id=None, on_chunk=None):
@@ -1797,6 +1804,65 @@ def _checkpoint_round(path, meta, chapters, revision):
     return _write_generated(path, meta, chapters, revision)
 
 
+def _story_material(path, meta, chapters, mode, *, rewrite_at=None):
+    """写作入口持有任务权。旧稿身份仅在下一次正常提交时持久化。"""
+    if not meta.get("identity_version"):
+        ensure_identities(meta, chapters)
+    with lock_novel(path.stem):
+        try:
+            return snapshot(meta, chapters, mode, _content_revision, rewrite_at=rewrite_at,
+                            store=FileMemoryStore(path))
+        except (MemoryUnavailable, OSError, UnicodeError):
+            app.logger.warning("长期记忆不可用，保留原件并仅使用当前可见正文")
+            return snapshot(meta, chapters, mode, _content_revision, rewrite_at=rewrite_at)
+
+
+def _remember_chapter(path, meta, chapters, revision, job, provider_id, index,
+                       *, cancelled=None, model=None):
+    """模型在锁外工作。派生数据失败不回滚正文，后续按来源补缺。"""
+    def check():
+        if cancelled:
+            cancelled()
+        if job.get("cancel"):
+            raise JobCancelledError()
+
+    def request(messages):
+        result, reason = chat([{"role": r, "content": t} for r, t in messages],
+                              temperature=0.1, max_tokens=2400, provider_id=provider_id,
+                              timeout=60, attempts=1)
+        if reason == "length":
+            raise ValueError("记忆抽取被截断")
+        return result
+
+    check()
+    store = FileMemoryStore(path)
+    mode = meta.get("type")
+    if mode not in ("original", "fanfic", "continuation"):
+        mode = "continuation"
+    try:
+        with lock_novel(path.stem):
+            if not _owns_book(job, path) or revision != _manuscript_revision(path):
+                raise BookBusyError("记忆来源已变化")
+            material = snapshot(meta, chapters, mode, _content_revision, store=store)
+        view = material.story.memory
+        ref = material.story.refs[index]
+        if ref not in view.gaps:
+            return
+        services = Services(model or request, len, check, store)
+        text = material.read_visible(ref)
+        for delta in extract_delta(Source(view.scope, (ref,)), text, services, view, limit=4000):
+            view = apply_delta(view, delta)
+        with lock_novel(path.stem):
+            check()
+            if not _owns_book(job, path) or revision != _manuscript_revision(path):
+                raise BookBusyError("记忆保存前原稿已变更")
+            store.save_memory(view)
+        if ref in view.gaps:
+            app.logger.warning("章节记忆尚未完整提取，已保留缺口")
+    except (MemoryUnavailable, OSError, UnicodeError):
+        app.logger.warning("记忆文件无法安全更新，正文已保留")
+
+
 def run_continuation_job(job, data):
     mode = data.get("mode") or "continuation"
     source_text = data.get("source_text") or ""
@@ -2029,6 +2095,8 @@ def run_continuation_job(job, data):
                 meta["status"] = "generating"
                 revision = _checkpoint_round(path, meta, chapters, revision)
 
+            _remember_chapter(path, meta, chapters, revision, job, provider_id, -1)
+
         meta["rounds"] = meta.get("rounds", []) + [{
             "start": pending["start"], "end": start + n - 1,
             "instruction": pending["instruction"],
@@ -2230,8 +2298,9 @@ def run_rewrite_job(job, data):
             meta["summary_upto"] = 0
             meta["status"] = "done"
             meta.pop("error", None)
-            _write_generated(p, meta, chapters, revision)
-            update_job(job, status="done", step="重写完成", message=f"第 {num} 章已重写", novel_name=p.stem)
+            revision = _write_generated(p, meta, chapters, revision)
+        _remember_chapter(p, meta, chapters, revision, job, provider_id, idx)
+        update_job(job, status="done", step="重写完成", message=f"第 {num} 章已重写", novel_name=p.stem)
     except (JobCancelledError, BookBusyError):
         raise
     except Exception as exc:
@@ -2319,6 +2388,7 @@ def run_original_job(job, data):
                 meta["words"] = sum(len(re.sub(r"\s+", "", c["content"])) for c in chapters)
                 meta["status"] = "done" if len(chapters) == job["total"] else "generating"
                 revision = _write_generated(path, meta, chapters, revision)
+            _remember_chapter(path, meta, chapters, revision, job, provider["id"], -1)
         update_job(job, status="done", step="完成", message="原创生成完成")
     except JobCancelledError:
         _finalize_cancelled(job, path, meta, chapters, revision)

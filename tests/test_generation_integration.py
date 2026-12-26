@@ -1,6 +1,8 @@
 """仅使用合成原文与本地模型替身。"""
 import json
 
+import pytest
+
 import app
 
 SOURCE = "第一段\n\n第二段\n\nFUTURE_ONLY"
@@ -79,3 +81,37 @@ def test_legacy_state_includes_tail(monkeypatch):
     monkeypatch.setattr(engine, "save_novel_runtime", lambda *args: None)
     engine.update_story_state_after_chapter("样本", "开篇", "文" * 3200 + "章末转折", 1, runtime={})
     assert "章末转折" in calls[0]
+
+
+def test_commit_then_extract_and_reject_stale_revision(monkeypatch):
+    path = app.NOVELS_DIR / "长篇.md"
+    meta, chapters = {}, [{"title": "初遇", "content": "乙离开"}]
+    app.write_novel(path, meta, chapters)
+    job = app.new_job("continuation", 1)
+    assert app.acquire_book(path.stem, holder=job["id"])
+    revision = app._manuscript_revision(path)
+    calls = []
+    def model(messages):
+        calls.append(messages)
+        return '[{"kind":"event","value":"乙离开","evidence":"乙离开","known_by":["甲"]}]'
+    try:
+        for _ in range(2):
+            app._remember_chapter(path, meta, chapters, revision, job, None, 0, model=model)
+        assert len(calls) == 1
+        material = app._story_material(path, meta, chapters, "continuation")
+        assert not material.story.memory.gaps
+        msgs, usage = app.compose(material, "创作", "新章", characters=("甲",))
+        assert "已确认知情者：甲" in str(msgs) and usage["input"] <= 8000
+        assert usage["actual_input"] is None
+        chapters[0]["content"] = "乙留下"
+        app.write_novel(path, meta, chapters)
+        with pytest.raises(app.BookBusyError):
+            app._remember_chapter(path, meta, chapters, revision, job, None, 0, model=model)
+        assert app._story_material(path, meta, chapters, "continuation").story.memory.gaps
+        before = path.read_bytes()
+        app._remember_chapter(path, meta, chapters, app._manuscript_revision(path), job,
+                              None, 0, model=lambda _: "bad")
+        assert path.read_bytes() == before
+        assert app._story_material(path, meta, chapters, "continuation").story.memory.gaps
+    finally:
+        app.release_book(path.stem, job["id"])
