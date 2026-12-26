@@ -52,14 +52,15 @@ def ensure_identities(meta, chapters):
     meta["identity_directory"] = _directory(chapters)
 
 
-def check_identity(data, meta, index=None):
+def check_identity(data, meta, index=None, *, chapter_count=None):
     if data.get("book_id") is not None and data["book_id"] != meta.get("snapshot_book_id"):
         raise IdentityConflict("作品已变更，请刷新")
     ids = meta.get("snapshot_chapters", {})
     if data.get("chapter_id") is not None and data["chapter_id"] != ids.get(str(index)):
         raise IdentityConflict("章节已变更，请刷新")
     if data.get("chapter_ids") is not None:
-        if data["chapter_ids"] != [ids.get(str(i)) for i in range(len(ids))]:
+        count = len(ids) if chapter_count is None else chapter_count
+        if data["chapter_ids"] != [ids.get(str(i)) for i in range(count)]:
             raise IdentityConflict("目录身份已变更，请刷新")
 
 

@@ -492,11 +492,11 @@ def test_original_studio_all_endpoints(client):
     import threading
     step_event = threading.Event()
 
-    def mock_chat_generator(*args, **kwargs):
-        step_event.wait(timeout=1.0)
-        return (fake_ch_content, "stop")
+    def mock_generate_text(*args, **kwargs):
+        step_event.wait(timeout=3.0)
+        return fake_ch_content
 
-    with patch("original_studio.engine.chat", side_effect=mock_chat_generator):
+    with patch("original_studio.engine.generate_text", side_effect=mock_generate_text):
         r_start = client.post("/api/novel/original/stage/start", json={
             "novel_id": novel_id,
             "stage_index": 1,
@@ -526,8 +526,9 @@ def test_original_studio_all_endpoints(client):
         step_event.set()
         from original_studio.engine import get_stage_runner
         runner = get_stage_runner(job_id)
-        if runner and getattr(runner, "_thread", None):
-            runner._thread.join(timeout=3.0)
+        if runner:
+            runner.thread.join(timeout=3.0)
+            assert not runner.thread.is_alive()
 
     # 6. POST /api/novel/original/stage/checkpoint (Evaluate & Writeback)
     fake_eval = json.dumps({

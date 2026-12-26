@@ -748,7 +748,7 @@ class StageRunner:
                     meta.setdefault("stage_commits", {})[commit_key] = {
                         "index": global_idx - 1, "title": ch_title, "chapter_id": cid,
                     }
-                    meta["total_words"] = sum(len(re.sub(r"\s", "", c["content"])) for c in chapters)
+                    meta["words"] = meta["total_words"] = sum(len(re.sub(r"\s", "", c["content"])) for c in chapters)
                     meta["updated_at"] = now_iso()
                     revision = _write_generated(md_path, meta, chapters, revision)
 

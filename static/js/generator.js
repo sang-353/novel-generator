@@ -441,7 +441,7 @@ async function loadExistingNovelsIntoContinuation() {
     const novels = await api('/api/novels');
     const curVal = sel.value;
     sel.innerHTML = '<option value="">-- 选择书架中的已有小说 --</option>' +
-      novels.map(n => `<option value="${escapeHtml(n.name)}">${escapeHtml(n.title || n.name)} (${n.chapters ?? n.chapters_count ?? 0}章 · ${(n.type === 'fanfic' ? '同人' : (n.type === 'continuation' ? '续写' : '原创'))})</option>`).join('');
+      novels.map(n => `<option value="${escapeHtml(n.name)}" data-book-id="${escapeHtml(n.book_id || '')}">${escapeHtml(n.title || n.name)} (${n.chapters ?? n.chapters_count ?? 0}章 · ${(n.type === 'fanfic' ? '同人' : (n.type === 'continuation' ? '续写' : '原创'))})</option>`).join('');
     if (curVal) sel.value = curVal;
   } catch (e) {}
 }
@@ -449,13 +449,13 @@ async function loadExistingNovelsIntoContinuation() {
 on('ct_open_round_btn', () => {
   const name = $('ct_existing_sel') ? $('ct_existing_sel').value : '';
   if (!name) { toast('请先在下拉列表中选择要续写的小说'); return; }
-  openContinueCard(name, 'continuation');
+  openContinueCard(name, 'continuation', { bookId: $('ct_existing_sel').selectedOptions[0]?.dataset.bookId });
 });
 
 on('ct_open_variants_btn', async () => {
   const name = $('ct_existing_sel') ? $('ct_existing_sel').value : '';
   if (!name) { toast('请先在下拉列表中选择要续写的小说'); return; }
-  await openContinueCard(name, 'continuation');
+  await openContinueCard(name, 'continuation', { bookId: $('ct_existing_sel').selectedOptions[0]?.dataset.bookId });
   await runRoundVariantsFlow();
 });
 
@@ -679,6 +679,7 @@ let roundNovelName = null;   // 关联的小说
 let roundMode = null;        // continuation | fanfic | rewrite
 let roundProviderId = null;  // 该书所用模型 id
 let roundOrderRevision = null;
+let roundBookId = null;
 let roundChapterIdx = null;  // 重写模式下的章节下标
 
 // 卡片要用的书籍数据：阅读器里已经拉过整本就直接复用。
@@ -723,6 +724,8 @@ async function openContinueCard(novelName, mode, opts = {}) {
   try {
     const d = await novelForCard(novelName);
     if (epoch !== roundEpoch) return;
+    if (opts.bookId && opts.bookId !== d.book_id) throw new Error('作品已变更，请刷新书架');
+    roundBookId = d.book_id;
     const meta = d.meta;
     roundProviderId = meta.provider_id || null;
     $('rm_title').textContent = (opts.fromRound ? '本轮续写完成' : '续写') + '《' + (meta.title || novelName) + '》';
@@ -815,6 +818,7 @@ function cleanupRoundModalState() {
   roundJobId = null;
   roundNovelName = null; roundMode = null; roundChapterIdx = null;
   roundOrderRevision = null;
+  roundBookId = null;
 }
 
 function closeRoundModal() {
@@ -831,7 +835,7 @@ async function runRoundVariantsFlow() {
   const epoch = roundEpoch;
   const name = roundNovelName;
   const current = () => request === roundVariantsRequest && epoch === roundEpoch && name === roundNovelName;
-  if (!roundNovelName) { toast('请先选择要续写的小说'); return; }
+  if (!roundNovelName || $('rm_start').disabled) { toast('请先选择要续写的小说'); return; }
   const wrap = $('rm_variants_wrap');
   const cardsBox = $('rm_variants_cards');
   if (!wrap || !cardsBox) return;
@@ -896,7 +900,7 @@ on('rm_start', async () => {
 });
 
 async function startRoundJob(extraInstruction = null) {
-  if (!roundNovelName || roundTimer) return;
+  if (!roundNovelName || roundTimer || $('rm_start').disabled) return;
   const epoch = ++roundEpoch;
   const novelName = roundNovelName;
   const providerId = $('rm_provider').value;
@@ -935,6 +939,7 @@ async function startRoundJob(extraInstruction = null) {
       const r = await api('/api/generate', 'POST', {
         mode: roundMode,
         novel_name: roundNovelName,
+        book_id: roundBookId,
         new_instruction: finalInst,
         chapters: parseInt($('rm_chapters').value) || 1,
         per_chapter_words: parseInt($('rm_per_words').value) || 3000,

@@ -302,15 +302,32 @@ class RuntimeUnavailable(RuntimeError):
 def _read_runtime(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or not data:
+        # 磁盘文件必须能识别为运行状态；默认值仅用于初始化和兼容旧版单卷结构。
+        if (not isinstance(data, dict) or data.get("schema_version", SCHEMA_VERSION) != SCHEMA_VERSION
+                or type(data.get("current_stage_index")) is not int or data["current_stage_index"] < 1
+                or not ("current_stage_beats" in data or "beats_by_stage" in data)
+                or data.get("status", "idle") not in VALID_STATUSES
+                or not isinstance(data.get("active_job"), (dict, type(None)))):
             raise ValueError()
         for key, kind in (("beats_by_stage", dict), ("story_state", dict), ("checkpoints", list)):
             if key in data and not isinstance(data[key], kind):
                 raise ValueError()
+        story = data.get("story_state", {})
+        if (not isinstance(story.get("characters_ledger", {}), dict)
+                or not isinstance(story.get("clues_ledger", []), list)
+                or not isinstance(story.get("rolling_summary", ""), str)
+                or any(not k.isdecimal() or int(k) < 1 for k in data.get("beats_by_stage", {}))):
+            raise ValueError()
         groups = [data.get("current_stage_beats", []), *data.get("beats_by_stage", {}).values()]
         if any(not isinstance(group, list) or any(not isinstance(b, dict) for b in group)
                for group in groups):
             raise ValueError()
+        for group in groups:
+            for beat in group:
+                if (not isinstance(beat.get("title"), str) or not beat["title"].strip()
+                        or not isinstance(beat.get("is_generated", False), bool)
+                        or not isinstance(beat.get("planted_clues", []), list)):
+                    raise ValueError()
         return validate_runtime(data)
     except (OSError, ValueError, TypeError, OverflowError) as exc:
         raise RuntimeUnavailable("运行状态损坏或不可读，已停止覆盖，请检查运行文件或恢复备份") from exc
@@ -387,6 +404,7 @@ def init_novel_three_layers(
                 "spec_ref": f"{stem}.spec.json",
                 "runtime_ref": f"{stem}.runtime.json",
                 "current_volume": 1,
+                "words": 0,
                 "total_words": 0,
                 "created_at": now_iso(),
                 "updated_at": now_iso(),

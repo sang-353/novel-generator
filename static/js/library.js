@@ -56,7 +56,9 @@ async function loadChapterBackups() {
               ? '确认还原原章节？当前内容会自动备份。'
               : '确认将备份插入原书？现有章节将保留。';
             if (!confirm(message)) return;
-            const r = await api('/api/trash/chapters/' + encodeURIComponent(file) + '/restore', 'POST');
+            const r = await api('/api/trash/chapters/' + encodeURIComponent(file) + '/restore', 'POST', {
+              content_revision: backup.content_revision
+            });
             toast('已恢复章节「' + r.title + '」');
           } else {
             if (!confirm('删除该快照后不可恢复，确定？')) return;
@@ -262,7 +264,7 @@ function renderLibraryView() {
     const contBtn = card.querySelector('[data-act=continue]');
     if (contBtn) contBtn.onclick = e => {
       e.stopPropagation();
-      openContinueCard(name, item && item.type === 'fanfic' ? 'fanfic' : 'continuation');
+      openContinueCard(name, item && item.type === 'fanfic' ? 'fanfic' : 'continuation', { bookId: item?.book_id });
     };
 
     const epubBtn = card.querySelector('[data-act=epub]');
@@ -275,9 +277,9 @@ function renderLibraryView() {
     if (moreBtn) moreBtn.onclick = e => {
       e.stopPropagation();
       openCardMoreMenu(moreBtn, item || { name, title: name }, {
-        rename: () => openRenameModal(name, item ? item.title : name),
+        rename: () => openRenameModal(name, item ? item.title : name, null, item?.book_id),
         privacy: () => {
-          api('/api/novels/' + encodeURIComponent(name) + '/privacy', 'POST', { private: true })
+          api('/api/novels/' + encodeURIComponent(name) + '/privacy', 'POST', { private: true, book_id: item?.book_id })
             .then(() => { clearPrivateReader(name); toast('已移入隐私书架'); loadLibrary(); loadPrivateShelf(); })
             .catch(err => { if (err.locked) toast('隐私书架已锁定，请先解锁'); else toast(err.message); });
         },
@@ -285,7 +287,7 @@ function renderLibraryView() {
         export_md: () => exportNovel(name, 'md'),
         delete: () => {
           if (!confirm(`确定删除《${item ? item.title : name}》？删除后先移入回收站。`)) return;
-          api('/api/novels/' + encodeURIComponent(name), 'DELETE')
+          api('/api/novels/' + encodeURIComponent(name), 'DELETE', { book_id: item?.book_id })
             .then(() => { toast('已移入回收站'); loadLibrary(); })
             .catch(err => toast(err.message));
         }
@@ -315,6 +317,7 @@ function renderLibraryView() {
 
   tb.querySelectorAll('tr.novel').forEach(tr => {
     const name = tr.dataset.name;
+    const item = libCachedItems.find(it => it.name === name);
     const title = tr.querySelector('td:nth-child(2)').textContent;
     tr.tabIndex = 0;
     tr.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openReader(name); } };
@@ -324,11 +327,11 @@ function renderLibraryView() {
     const epBtn = tr.querySelector('[data-act=epub]');
     if (epBtn) epBtn.onclick = e => { e.stopPropagation(); exportNovel(name, 'epub'); };
     const renBtn = tr.querySelector('[data-act=rename]');
-    if (renBtn) renBtn.onclick = e => { e.stopPropagation(); openRenameModal(name, title); };
+    if (renBtn) renBtn.onclick = e => { e.stopPropagation(); openRenameModal(name, title, null, item?.book_id); };
     tr.querySelector('[data-act=priv]').onclick = async e => {
       e.stopPropagation();
       try {
-        await api('/api/novels/' + encodeURIComponent(name) + '/privacy', 'POST', { private: true });
+        await api('/api/novels/' + encodeURIComponent(name) + '/privacy', 'POST', { private: true, book_id: item?.book_id });
         clearPrivateReader(name);
         toast('已移入隐私书架');
         loadLibrary();
@@ -341,7 +344,7 @@ function renderLibraryView() {
     tr.querySelector('[data-act=del]').onclick = async e => {
       e.stopPropagation();
       if (!confirm(`确定删除《${title}》？删除后先移入回收站。`)) return;
-      try { await api('/api/novels/' + encodeURIComponent(name), 'DELETE'); toast('已移入回收站'); loadLibrary(); }
+      try { await api('/api/novels/' + encodeURIComponent(name), 'DELETE', { book_id: item?.book_id }); toast('已移入回收站'); loadLibrary(); }
       catch (err) { toast(err.message); }
     };
   });
@@ -467,6 +470,7 @@ function renderPrivateList(items) {
       </td>
     </tr>`).join('');
   tb.querySelectorAll('tr.novel').forEach(tr => {
+    const item = items.find(it => it.name === tr.dataset.name);
     tr.tabIndex = 0;
     tr.addEventListener('keydown', e => {
       if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openReader(tr.dataset.name); }
@@ -475,7 +479,7 @@ function renderPrivateList(items) {
     tr.querySelector('[data-act=unpriv]').onclick = async e => {
       e.stopPropagation();
       try {
-        await api('/api/novels/' + encodeURIComponent(tr.dataset.name) + '/privacy', 'POST', { private: false });
+        await api('/api/novels/' + encodeURIComponent(tr.dataset.name) + '/privacy', 'POST', { private: false, book_id: item?.book_id });
         toast('已移出隐私书架');
         loadPrivateShelf();
         loadLibrary();
@@ -485,7 +489,7 @@ function renderPrivateList(items) {
       e.stopPropagation();
       if (!confirm('确定删除《' + tr.querySelector('td:nth-child(2)').textContent + '》？删除后先移入回收站，可恢复。')) return;
       try {
-        await api('/api/novels/' + encodeURIComponent(tr.dataset.name), 'DELETE');
+        await api('/api/novels/' + encodeURIComponent(tr.dataset.name), 'DELETE', { book_id: item?.book_id });
         toast('已移入回收站');
         loadPrivateShelf();
         loadLibrary();
@@ -552,8 +556,10 @@ async function exportNovel(name, fmt) {
 // ==================== 重命名功能 ====================
 let renameTargetName = null;
 let renameCallback = null;
+let renameTargetBookId = null;
 
-function openRenameModal(novelName, currentTitle, onDone = null) {
+function openRenameModal(novelName, currentTitle, onDone = null, bookId = null) {
+  renameTargetBookId = bookId;
   renameTargetName = novelName;
   renameCallback = onDone;
   $('rename_modal_title').textContent = '修改小说标题 · ' + (currentTitle || novelName);
@@ -561,7 +567,7 @@ function openRenameModal(novelName, currentTitle, onDone = null) {
   openModal('rename_modal', {
     mask: false,
     esc: true,
-    onClose: () => { renameTargetName = null; renameCallback = null; }
+    onClose: () => { renameTargetName = null; renameCallback = null; renameTargetBookId = null; }
   });
   setTimeout(() => $('rename_input').focus(), 150);
 }
@@ -575,13 +581,12 @@ on('btn_confirm_rename', async () => {
   const newTitle = $('rename_input').value.trim();
   if (!newTitle) { toast('标题不能为空'); return; }
   const oldName = renameTargetName;
+  const callback = renameCallback;
   try {
-    const res = await api('/api/novels/' + encodeURIComponent(oldName) + '/rename', 'POST', { title: newTitle });
+    const res = await api('/api/novels/' + encodeURIComponent(oldName) + '/rename', 'POST', { title: newTitle, book_id: renameTargetBookId });
     toast('已更名为《' + newTitle + '》');
     closeRenameModal();
-    if (typeof renameCallback === 'function') {
-      renameCallback(newTitle, res.new_name);
-    }
+    if (typeof callback === 'function') callback(newTitle, res.new_name);
     loadLibrary();
     if (privacyToken()) loadPrivateShelf();
   } catch (e) {

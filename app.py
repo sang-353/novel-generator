@@ -612,13 +612,7 @@ def sanitize_filename(name):
 
 
 def unique_path(title):
-    base = sanitize_filename(title)
-    p = NOVELS_DIR / f"{base}.md"
-    i = 2
-    while p.exists():
-        p = NOVELS_DIR / f"{base}({i}).md"
-        i += 1
-    return p
+    return _free_bundle_path(NOVELS_DIR, sanitize_filename(title).rstrip())
 
 
 def escape_content_line(line):
@@ -792,6 +786,9 @@ def write_novel(path, meta, chapters):
         meta["snapshot_chapters"] = {str(i): meta["snapshot_chapters"][str(i)] for i in range(len(chapters))}
     ensure_identities(meta, chapters)
     sync_stage_commits(meta, chapters)
+    # 旧版原创工作台使用 total_words，编辑或跨模块写回时同步两种字段。
+    if "total_words" in meta and meta.get("words") != meta["total_words"]:
+        meta["words"] = meta["total_words"] = sum(len(re.sub(r"\s+", "", c["content"])) for c in chapters)
     meta["updated"] = now_iso()
     parts = ["---", json.dumps(meta, ensure_ascii=False), "---", ""]
     last_volume = "正文"
@@ -1068,7 +1065,8 @@ def split_source_paragraphs(text):
 
 def read_meta_only(path):
     """只读小说文件头部 front matter，避免整本解析（书架/档案复用等场景）。"""
-    with path.open(encoding="utf-8-sig") as stream:
+    # Windows 打开的读句柄会阻止同一路径的 os.replace。
+    with lock_novel(path.stem), path.open(encoding="utf-8-sig") as stream:
         return _read_frontmatter(stream)
 
 
@@ -1103,7 +1101,7 @@ def _snapshot_matches(snap, name, idx, meta):
             and snap.get("chapter_id") and snap["chapter_id"] == ids.get(str(idx)))
 
 
-def _backup_chapter(novel_name, idx, chapter, *, meta=None, deleted=False):
+def _backup_chapter(novel_name, idx, chapter, *, meta=None, deleted=False, neighbors=None):
     """重写/删除章节前把旧版快照到 _trash/chapters/，返回快照文件名（失败返回 None）。"""
     try:
         CHAPTER_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -1117,6 +1115,7 @@ def _backup_chapter(novel_name, idx, chapter, *, meta=None, deleted=False):
             chapter_id = ids.setdefault(str(idx), uuid.uuid4().hex)
         (CHAPTER_BACKUP_DIR / fname).write_text(json.dumps({
             "kind": "deleted" if deleted else "version",
+            **(neighbors or {}),
             "chapter_id": chapter_id,
             "book_id": book_id,
             "private": bool(meta and meta.get("private")),
@@ -1761,6 +1760,24 @@ def _finalize_cancelled(job, path, meta, chapters, revision):
     update_job(job, status="cancelled", step="已取消", message="任务已取消", novel_name=path.stem)
 
 
+def _round_revision(meta, chapters):
+    digest = hashlib.sha256()
+    ids = meta.get("snapshot_chapters", {})
+    volume = "正文"
+    digest.update(json.dumps([meta.get("snapshot_book_id"), meta.get("original_count", 0)]).encode())
+    for i, chapter in enumerate(chapters):
+        volume = (chapter.get("volume") or "").strip() or volume
+        digest.update(json.dumps([ids.get(str(i)), volume, chapter["title"].strip(),
+                                  _content_revision(chapter)], ensure_ascii=False).encode())
+    return digest.hexdigest()
+
+
+def _checkpoint_round(path, meta, chapters, revision):
+    ensure_identities(meta, chapters)
+    meta["pending_round"]["revision"] = _round_revision(meta, chapters)
+    return _write_generated(path, meta, chapters, revision)
+
+
 def run_continuation_job(job, data):
     mode = data.get("mode") or "continuation"
     source_text = data.get("source_text") or ""
@@ -1893,6 +1910,7 @@ def run_continuation_job(job, data):
         raise BookBusyError(f"《{path.stem}》已有生成任务在进行中，请等待完成或取消后再试。")
     try:
         update_job(job, novel_name=path.stem, step="开始续写")
+        meta["words"] = sum(len(re.sub(r"\s+", "", c["content"])) for c in chapters)
         pending = meta.get("pending_round") if data.get("_resume_round") else None
         if pending:
             start = pending["start"] + pending["completed"]
@@ -1905,7 +1923,7 @@ def run_continuation_job(job, data):
             meta["pending_round"] = pending
             meta["status"] = "generating"
             meta.pop("error", None)
-            revision = _write_generated(path, meta, chapters, revision)
+            revision = _checkpoint_round(path, meta, chapters, revision)
         for i in range(start, start + n):
             if job.get("cancel"):
                 _finalize_cancelled(job, path, meta, chapters, revision)
@@ -1986,16 +2004,16 @@ def run_continuation_job(job, data):
                 if job.get("cancel"):
                     raise JobCancelledError()
                 chapters.append({"title": title_line, "content": body})
+                meta["words"] += len(re.sub(r"\s+", "", body))
                 pending["completed"] += 1
                 meta["status"] = "generating"
-                revision = _write_generated(path, meta, chapters, revision)
+                revision = _checkpoint_round(path, meta, chapters, revision)
 
         meta["rounds"] = meta.get("rounds", []) + [{
             "start": pending["start"], "end": start + n - 1,
             "instruction": pending["instruction"],
             "ts": now_iso(),
         }]
-        meta["words"] = sum(len(re.sub(r"\s", "", c["content"])) for c in chapters)
 
         # 滚动摘要：续写内容累计超阈值时增量压缩
         maybe_rollup_summary(meta, chapters, job, provider_id=provider_id)
@@ -2020,6 +2038,11 @@ def run_continuation_job(job, data):
 
 
 ROLLUP_THRESHOLD = 30000  # 续写正文累计超过该字符数后启用滚动摘要
+
+
+def _invalidate_summary(meta):
+    if "story_summary" in meta or "summary_upto" in meta:
+        meta.update(story_summary="", summary_upto=0)
 
 
 def maybe_rollup_summary(meta, chapters, job=None, provider_id=None):
@@ -2528,8 +2551,9 @@ def _shelf_summary(path, private):
         return None
     # 已升级的文件逐章保存 ID，完整映射的长度就是章节数。
     ids = meta.get("snapshot_chapters")
-    words = meta.get("words")
+    words = meta.get("words", meta.get("total_words"))
     if (meta.get("identity_version") == 1 and isinstance(ids, dict)
+            and meta.get("total_words", words) == words
             and type(words) is int and words >= 0
             and all(str(i) in ids for i in range(len(ids)))):
         return _novel_item(path, meta, ids, words)
@@ -2559,12 +2583,13 @@ def _novel_item(p, meta, chapters, words):
     status = meta.get("status", "done")
     return {
         "name": name,
+        "book_id": meta.get("snapshot_book_id"),
         "title": meta.get("title", p.stem),
         "type": meta.get("type", "original"),
         "status": status,
         "stale": status == "generating" and not book_busy(name),
         "chapters": len(chapters),
-        "words": meta.get("words", words),
+        "words": words,
         "updated": meta.get("updated", ""),
         "error": meta.get("error", ""),
         "source_title": meta.get("source_title", ""),
@@ -2615,6 +2640,7 @@ def api_set_novel_privacy(name):
         if book_busy(p.stem):
             return jsonify({"error": "生成中，暂时无法修改隐私设置"}), 409
         meta, chapters, _ = parse_novel(p, repair=False)
+        check_identity(data, meta)
         if want:
             meta["private"] = True
         else:
@@ -2638,8 +2664,44 @@ def _identity_reply(meta):
     return {"book_id": meta["snapshot_book_id"], "chapter_ids": meta["snapshot_chapters"]}
 
 
+def _content_revision(chapter):
+    # 与 Markdown 回读时的换行和首尾空白规范保持一致。
+    text = chapter["content"].strip().replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _check_content_revision(data, chapter, index=None):
+    if index is None:
+        if "content_revision" not in data:
+            return
+        expected = data["content_revision"]
+    else:
+        if "content_revisions" not in data:
+            return
+        versions = data["content_revisions"]
+        expected = versions[index] if isinstance(versions, list) and index < len(versions) else None
+    if expected != _content_revision(chapter):
+        raise IdentityConflict("章节正文已更新，请刷新后核对")
+
+
+def _check_realign_revisions(data, chapters, original_count, removed=(), realign=True):
+    if "content_revisions" not in data:
+        return
+    # 用删除前的原始下标校验，全部校验通过后才允许生成快照。
+    deleted = set(removed)
+    for idx in deleted:
+        _check_content_revision(data, chapters[idx], idx)
+    if realign:
+        kept = [i for i in range(len(chapters)) if i not in deleted]
+        planned = [chapters[i].copy() for i in kept]
+        _realign_chapters_internal(planned, original_count)
+        for idx, updated in zip(kept, planned):
+            if updated != chapters[idx]:
+                _check_content_revision(data, chapters[idx], idx)
+
+
 def _check_directory_revision(data, chapters, meta):
-    check_identity(data, meta, data.get("index"))
+    check_identity(data, meta, data.get("index"), chapter_count=len(chapters))
     if data.get("book_id") and "chapter_order_revision" not in data:
         raise StaleDirectory()
     # 老客户端没有版本字段；提供版本时必须与锁内读取的原始目录一致。
@@ -2723,12 +2785,14 @@ def api_get_novel(name):
         revision = chapter_order_revision(chapters)
         chapters = [chapter.copy() for chapter in chapters]
         for chapter in chapters:
+            chapter["content_revision"] = _content_revision(chapter)
             repair_chapter_title(chapter)
         chapter_summaries = [
             {
                 "title": c.get("title", ""),
                 "words": len(re.sub(r"\s+", "", c.get("content", ""))),
                 "volume": c.get("volume", "正文"),
+                "content_revision": c["content_revision"],
                 "chapter_id": (meta.get("snapshot_chapters") or {}).get(str(i)) if not meta.get("identity_conflict") else None
             }
             for i, c in enumerate(chapters)
@@ -2763,6 +2827,7 @@ def api_get_chapter(name, idx):
         "ok": True,
         "index": idx,
         "book_id": meta.get("snapshot_book_id"),
+        "content_revision": _content_revision(c),
         "chapter_id": meta.get("snapshot_chapters", {}).get(str(idx)) if not meta.get("identity_conflict") else None,
         "title": c.get("title", ""),
         "content": c.get("content", ""),
@@ -2784,7 +2849,7 @@ def api_append_chapter(name):
             return jsonify({"error": "请先解锁隐私书架", "locked": True}), 403
         if book_busy(name):
             return jsonify({"error": "生成中，暂时无法新增章节"}), 409
-        check_identity(data, meta)
+        check_identity(data, meta, chapter_count=len(chapters))
         if data.get("chapter_order_revision") != chapter_order_revision(chapters):
             return jsonify({"error": "目录已更新，请刷新后重试"}), 409
         chapter = {"title": title.strip(), "content": "", "volume": "正文"}
@@ -2792,6 +2857,7 @@ def api_append_chapter(name):
         meta["chapters"] = len(chapters)
         write_novel(path, meta, chapters)
         return jsonify({"ok": True, "index": len(chapters) - 1, "chapter": chapter,
+                        "content_revision": _content_revision(chapter),
                         **_identity_reply(meta), "chapter_order_revision": chapter_order_revision(chapters)}), 201
 
 
@@ -2837,6 +2903,7 @@ def api_edit_chapter(name, idx):
 
         c_words = len(re.sub(r"\s+", "", chapters[idx]["content"]))
         meta["words"] = sum(len(re.sub(r"\s+", "", c.get("content", ""))) for c in chapters)
+        _invalidate_summary(meta)
         write_novel(p, meta, chapters)
         return jsonify({
             "ok": True,
@@ -2845,6 +2912,7 @@ def api_edit_chapter(name, idx):
             "content": chapters[idx]["content"],
             "words": c_words,
             "total_words": meta["words"],
+            "content_revision": _content_revision(chapters[idx]),
             **_identity_reply(meta), "chapter_order_revision": chapter_order_revision(chapters)
         })
 
@@ -2956,6 +3024,8 @@ def _bundle_route(handler):
                 return handler(name)
         except FileExistsError as exc:
             return jsonify({"error": str(exc)}), 409
+        except IdentityConflict:
+            raise
         except (OSError, ValueError) as exc:
             return jsonify({"error": f"关联文件处理失败：{exc}"}), 500
     return move
@@ -2968,10 +3038,12 @@ def api_delete_novel(name):
     p = safe_novel_path(name)
     if not p:
         return jsonify({"error": "小说不存在"}), 404
-    if _deny_private(read_meta_only(p), token):
+    meta = read_meta_only(p)
+    if _deny_private(meta, token):
         return jsonify({"error": "隐私书架已锁定，请先输入隐私密码", "locked": True}), 403
     if book_busy(p.stem):
         return jsonify({"error": "小说正在生成中，暂时无法删除小说"}), 409
+    check_identity(request.get_json(silent=True) or {}, meta)
     TRASH_DIR.mkdir(parents=True, exist_ok=True)
     target = _free_bundle_path(TRASH_DIR, p.stem)
     _move_novel_bundle(p, target)
@@ -2994,6 +3066,7 @@ def api_rename_novel(name):
             return jsonify({"error": "小说正在生成中，暂时无法更改标题"}), 409
 
         data = request.get_json(force=True) or {}
+        check_identity(data, meta)
         new_title = (data.get("title") or "").strip()
         if not new_title:
             return jsonify({"error": "小说标题不能为空"}), 400
@@ -3025,6 +3098,7 @@ def api_novel_bible(name):
         return jsonify({"ok": True, "name": p.stem, "title": meta.get("title", p.stem), "bible": bible})
 
     data = request.get_json(force=True) or {}
+    check_identity(data, meta)
     bible = data.get("bible") or {}
     if book_busy(p.stem):
         return jsonify({"error": "生成中，暂时无法保存设定"}), 409
@@ -3047,6 +3121,7 @@ def api_set_novel_preferences(name):
         return jsonify({"error": "未解锁隐私小说", "locked": True}), 403
 
     data = request.get_json(force=True) or {}
+    check_identity(data, meta)
     if book_busy(p.stem):
         return jsonify({"error": "生成中，暂时无法保存偏好"}), 409
     with lock_novel(p.stem):
@@ -3103,6 +3178,7 @@ def api_reorder_chapters(name):
         else:
             chapters = [chapters[i] for i in indices]
 
+        _invalidate_summary(meta)
         write_novel(p, meta, chapters)
         return jsonify({"ok": True, "count": len(chapters), **_identity_reply(meta), "chapter_order_revision": chapter_order_revision(chapters),
                         "chapters": [{"title": c["title"], "volume": c.get("volume", "正文")} for c in chapters]})
@@ -3166,6 +3242,7 @@ def api_restore_chapter_snapshot(name, idx):
 
         data = request.get_json(force=True) or {}
         _check_directory_revision(dict(data, index=idx), chapters, meta)
+        _check_content_revision(data, chapters[idx])
         snapshot_id = data.get("snapshot_id")
         if not snapshot_id:
             return jsonify({"error": "缺少 snapshot_id 参数"}), 400
@@ -3181,6 +3258,7 @@ def api_restore_chapter_snapshot(name, idx):
             chapters[idx]["title"] = snap_data["title"]
         chapters[idx]["content"] = snap_data.get("content", "")
         meta["words"] = sum(len(re.sub(r"\s+", "", c.get("content", ""))) for c in chapters)
+        _invalidate_summary(meta)
         write_novel(p, meta, chapters)
 
         return jsonify({
@@ -3188,6 +3266,7 @@ def api_restore_chapter_snapshot(name, idx):
             "index": idx,
             "title": chapters[idx]["title"],
             "content": chapters[idx]["content"],
+            "content_revision": _content_revision(chapters[idx]),
             **_identity_reply(meta), "chapter_order_revision": chapter_order_revision(chapters),
             "total_words": meta["words"],
             "words": len(re.sub(r"\s+", "", chapters[idx]["content"]))
@@ -3399,6 +3478,7 @@ def api_search_replace(name):
 
         if not preview_only and modified_chapters > 0:
             meta["words"] = sum(len(re.sub(r"\s+", "", c.get("content", ""))) for c in chapters)
+            _invalidate_summary(meta)
             write_novel(p, meta, chapters)
 
         return jsonify({
@@ -3520,6 +3600,7 @@ def api_list_chapter_backups():
     token = _request_token()
     items = []
     metadata = {}
+    revisions = {}
     if CHAPTER_BACKUP_DIR.exists():
         for p in _recent_files(CHAPTER_BACKUP_DIR, "*.json"):
             snap = load_chapter_backup(p.name) or {}
@@ -3536,7 +3617,25 @@ def api_list_chapter_backups():
             if _deny_private(novel_meta, token) or _deny_private(snap, token):
                 continue
             blocker = _backup_restore_blocker(snap, novel_meta)
+            revision = None
+            if not blocker and snap.get("kind") == "version" and snap.get("chapter_id"):
+                if novel not in revisions:
+                    try:
+                        path = safe_novel_path(novel)
+                        if not path:
+                            continue
+                        current, chapters, _ = _reader_snapshot(path)
+                        if _deny_private(current, token) or current.get("identity_conflict"):
+                            continue
+                        revisions[novel] = {cid: _content_revision(chapters[int(i)])
+                                            for i, cid in current["snapshot_chapters"].items()}
+                    except (OSError, ValueError, KeyError, IndexError, TypeError):
+                        continue
+                revision = revisions[novel].get(snap["chapter_id"])
+                if not revision:
+                    continue
             items.append({
+                "content_revision": revision,
                 "can_restore": not blocker,
                 "restore_blocker": blocker,
                 "file": p.name,
@@ -3547,6 +3646,42 @@ def api_list_chapter_backups():
                 "ts": snap.get("ts", ""),
             })
     return jsonify(items)
+
+
+def _restore_position(snap, ids, count):
+    fallback = min(snap["index"], count)
+    if not snap.get("batch_id"):
+        return fallback
+    positions = {cid: int(i) for i, cid in ids.items()}
+    missing = None
+
+    def locate(direction):
+        nonlocal missing
+        cid = snap.get(direction)
+        visited = set()
+        while isinstance(cid, str) and cid not in visited:
+            if cid in positions:
+                return positions[cid]
+            visited.add(cid)
+            # 相邻章节尚未恢复时，沿同批快照寻找仍在目录中的最近章节。
+            if missing is None:
+                missing = {}
+                for file in CHAPTER_BACKUP_DIR.glob("*.json"):
+                    other = load_chapter_backup(file.name)
+                    if (other and other.get("batch_id") == snap["batch_id"]
+                            and other.get("book_id") == snap.get("book_id")
+                            and isinstance(other.get("chapter_id"), str)):
+                        missing[other["chapter_id"]] = other
+            cid = missing.get(cid, {}).get(direction)
+        return None
+
+    left = locate("previous_id")
+    right = locate("next_id")
+    if left is not None and right is not None and left >= right:
+        raise IdentityConflict("原章节前后顺序已改变，请先核对目录")
+    if right is not None:
+        return right
+    return left + 1 if left is not None else fallback
 
 
 @app.post("/api/trash/chapters/<fname>/restore")
@@ -3577,13 +3712,14 @@ def api_restore_chapter_backup(fname):
             idx = next((int(i) for i, value in ids.items() if value == chapter_id), -1)
             if not original_count <= idx < len(chapters):
                 return jsonify({"error": "找不到原章节，已取消覆盖"}), 409
+            _check_content_revision(request.get_json(silent=True) or {}, chapters[idx])
             if not _backup_chapter(p.stem, idx, chapters[idx], meta=meta):
                 return jsonify({"error": "备份失败，已取消覆盖"}), 500
             new_ch["volume"] = chapters[idx]["volume"]
             chapters[idx] = new_ch
         else:
             # 旧快照没有章节标识，只允许插入副本。
-            idx = min(idx, len(chapters))
+            idx = _restore_position(snap, ids, len(chapters))
             chapters.insert(idx, new_ch)
             ids = {str(int(i) + 1 if int(i) >= idx else int(i)): v for i, v in ids.items()}
             ids[str(idx)] = chapter_id or uuid.uuid4().hex
@@ -4009,6 +4145,7 @@ def api_delete_chapter(name):
             return jsonify({"error": "原作章节不可删除"}), 400
         if idx >= len(chapters):
             return jsonify({"error": "章节下标越界"}), 400
+        _check_content_revision(data, chapters[idx])
         # 先备份被删章节（可到「设置 -> 章节备份」恢复）
         if not _backup_chapter(p.stem, idx, chapters[idx], meta=meta, deleted=True):
             return jsonify({"error": "备份失败，已取消删除"}), 500
@@ -4044,17 +4181,23 @@ def _realign_chapters_internal(chapters, original_count=0):
         new_title = f"第{seq}章 {sub_name}".strip() if sub_name else f"第{seq}章"
         if new_title != old_title:
             ch["title"] = new_title
-            content = (ch.get("content") or "").strip()
-            lines = content.splitlines()
-            if lines:
-                first_l = lines[0].strip()
-                if re.match(r"^(?:#+\s*)?(?:第\s*\d+\s*[章回节话卷]|Chapter\s*\d+)", first_l, re.I):
-                    prefix = re.match(r"^(#+\s*)?", first_l).group(1) or ""
-                    lines[0] = f"{prefix}{new_title}".strip()
-                    ch["content"] = "\n".join(lines)
+            first, newline, rest = ch["content"].partition("\n")
+            prefix = re.match(r"^#+\s+", first)
+            if first == old_title or (prefix and first[prefix.end():] == old_title):
+                marker = "" if first == old_title else prefix.group()
+                ch["content"] = marker + new_title + newline + rest
             changed_count += 1
         seq += 1
     return changed_count
+
+
+def _backup_realign_changes(stem, meta, chapters, original_count):
+    before = [ch.copy() for ch in chapters]
+    changed = _realign_chapters_internal(chapters, original_count)
+    for idx, old in enumerate(before):
+        if old != chapters[idx] and not _backup_chapter(stem, idx, old, meta=meta):
+            return None
+    return changed
 
 
 @app.post("/api/novels/<name>/realign-numbers")
@@ -4074,8 +4217,13 @@ def api_realign_chapter_numbers(name):
         _check_directory_revision(data, chapters, meta)
 
         original_count = int(meta.get("original_count") or 0)
-        changed_count = _realign_chapters_internal(chapters, original_count)
+        _check_realign_revisions(data, chapters, original_count)
+        changed_count = _backup_realign_changes(p.stem, meta, chapters, original_count)
+        if changed_count is None:
+            return jsonify({"error": "备份失败，已取消序号对齐"}), 500
         if changed_count > 0:
+            meta["words"] = sum(len(re.sub(r"\s+", "", c["content"])) for c in chapters)
+            _invalidate_summary(meta)
             write_novel(p, meta, chapters)
         return jsonify({"ok": True, "changed_count": changed_count})
 
@@ -4110,17 +4258,25 @@ def api_batch_delete_chapters(name):
         if any(i < original_count for i in valid_indices):
             return jsonify({"error": "原作章节不可删除"}), 400
 
-        # 倒序弹出并备份
+        _check_realign_revisions(data, chapters, original_count, valid_indices, auto_realign)
+        # 倒序删除前固定原始相邻关系，避免移位后记录错误位置。
+        ensure_identities(meta, chapters)
+        ids = meta["snapshot_chapters"]
+        batch_id = uuid.uuid4().hex
         removed_titles = []
         for idx in valid_indices:
-            if not _backup_chapter(p.stem, idx, chapters[idx], meta=meta, deleted=True):
+            neighbors = {"batch_id": batch_id, "previous_id": ids.get(str(idx - 1)),
+                         "next_id": ids.get(str(idx + 1))}
+            if not _backup_chapter(p.stem, idx, chapters[idx], meta=meta, deleted=True, neighbors=neighbors):
                 return jsonify({"error": "备份失败，已取消批量删除"}), 500
             removed_titles.append(chapters.pop(idx)["title"])
             _shift_snapshot_ids(meta, idx)
 
         realigned_count = 0
         if auto_realign and chapters:
-            realigned_count = _realign_chapters_internal(chapters, original_count)
+            realigned_count = _backup_realign_changes(p.stem, meta, chapters, original_count)
+            if realigned_count is None:
+                return jsonify({"error": "备份失败，已取消批量删除和序号对齐"}), 500
 
         meta["words"] = sum(len(re.sub(r"\s", "", c["content"])) for c in chapters)
         meta["story_summary"] = ""
@@ -4155,6 +4311,7 @@ def api_rewrite_chapter(name):
         return jsonify({"error": "原作章节不可重写"}), 400
     if idx >= len(chapters):
         return jsonify({"error": "章节下标越界"}), 400
+    _check_content_revision(data, chapters[idx])
     per = _request_int(data, "per_chapter_words", 3000)
     job = new_job("rewrite", 1, p.stem)
     job["private"] = bool(meta.get("private"))
@@ -4629,13 +4786,19 @@ def api_generate():
         data = {**saved, **{k: v for k, v in data.items() if k not in ("resume_novel",)}}
         data["novel_name"] = p.stem
         pending = meta.get("pending_round")
-        if pending:
+        if "pending_round" in meta:
+            fields = ("target", "completed", "start", "base_count", "per_chapter_words")
             if (not isinstance(pending, dict) or pending.get("mode") not in ("continuation", "fanfic")
-                    or any(type(pending.get(k)) is not int for k in ("target", "completed", "start", "base_count"))
-                    or not 0 <= pending["completed"] <= pending["target"]
-                    or pending["base_count"] + pending["completed"] != len(chapters)):
-                return jsonify({"error": "续写进度和目录不一致，请先核对"}), 409
-            data.update(pending.get("options") or {})
+                    or any(type(pending.get(k)) is not int for k in fields)
+                    or min(pending["target"], pending["start"], pending["per_chapter_words"]) < 1
+                    or pending["base_count"] < 0 or not 0 <= pending["completed"] <= pending["target"]
+                    or pending["base_count"] + pending["completed"] != len(chapters)
+                    or not isinstance(pending.get("instruction"), str)
+                    or not isinstance(pending.get("options", {}), dict)
+                    or pending.get("revision") != _round_revision(meta, chapters)):
+                return jsonify({"error": "续写断点不完整或原稿已变化，请核对目录后手动续写"}), 409
+            options = pending.get("options", {})
+            data.update({k: options[k] for k in ("twist", "extra", "start_para") if k in options})
             data.update(_resume_round=True, mode=pending["mode"],
                         chapters=max(1, pending["target"] - pending["completed"]),
                         per_chapter_words=pending["per_chapter_words"],

@@ -229,6 +229,12 @@
     }
   }
 
+  function markRenamedBeatsDirty() {
+    for (const [stage, beats] of Object.entries(state.beatsByStage || {})) {
+      if (beats.length) (state.dirtyBeats ||= {})[stage] = true;
+    }
+  }
+
   function syncStageBeats(reset = false) {
     if (reset) {
       state.beatsByStage = {};
@@ -2012,6 +2018,7 @@
         state.beatRequest = null;
         state.checkpoint = null;
         if (!state.currentDraftId && !state.manualBeats) syncStageBeats(true);
+        else markRenamedBeatsDirty();
       }
       state.novelId = e.target.value.trim();
     } else if (e.target.id === 'c1_name_badge') {

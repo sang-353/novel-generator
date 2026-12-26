@@ -27,15 +27,19 @@ function setTocBatchMode(active) {
   renderToc($('rd_toc_filter') ? $('rd_toc_filter').value : '');
 }
 
-function directoryIdentity(d, idx) {
+function directoryIdentity(d, idx, includeContents = false) {
   const identity = { book_id: d.book_id, chapter_order_revision: d.chapter_order_revision };
-  if (idx != null) identity.chapter_id = d.chapters[idx]?.chapter_id;
-  else if (d.book_id) identity.chapter_ids = d.chapters.map(c => c.chapter_id);
+  if (idx != null) {
+    identity.chapter_id = d.chapters[idx]?.chapter_id;
+    identity.content_revision = d.chapters[idx]?.content_revision;
+  } else if (d.book_id) identity.chapter_ids = d.chapters.map(c => c.chapter_id);
+  if (includeContents) identity.content_revisions = d.chapters.map(c => c.content_revision);
   return identity;
 }
 
 function applyDirectoryIdentity(d, res) {
   d.chapter_order_revision = res.chapter_order_revision;
+  if (res.content_revision && d.chapters[res.index]) d.chapters[res.index].content_revision = res.content_revision;
   if (!res.book_id || !res.chapter_ids) return;
   d.book_id = res.book_id;
   d.chapters.forEach((ch, i) => { ch.chapter_id = res.chapter_ids[i]; });
@@ -57,6 +61,8 @@ async function ensureChapterContent(novelName, idx) {
       const res = await api('/api/novels/' + encodeURIComponent(novelName) + '/chapter/' + idx);
       if (res && res.ok) {
         if (ch.chapter_id && res.chapter_id !== ch.chapter_id) throw new Error('目录已更新，请刷新');
+        if (ch.content_revision && res.content_revision !== ch.content_revision) throw new Error('正文已更新，请刷新');
+        ch.content_revision = res.content_revision;
         ch.content = res.content || '';
         ch.words = typeof res.words === 'number' ? res.words : (ch.content ? ch.content.replace(/\s/g, '').length : 0);
         if (res.title) ch.title = res.title;
@@ -200,6 +206,7 @@ function setTocOpen(open) {
   }
 }
 function closeReaderPanels() {
+  if (!document.body.classList.contains('reading')) invalidateTocSearch();
   ['rd_settings', 'rd_more'].forEach(id => { const el = $(id); if (el) el.classList.remove('open'); });
   if (!isWide()) $('rd_toc').classList.remove('open');
   const modal = $('rd_assist_modal');
@@ -240,6 +247,7 @@ let readerRequest = 0;
 function clearPrivateReader(movedName) {
   readerRequest++;
   if (!readerData || (!readerData.meta?.private && readerData.name !== movedName)) return;
+  invalidateTocSearch();
   readerData = null;
   readerIdx = 0;
   chapterFetchPromises.clear();
@@ -272,6 +280,7 @@ function clearPrivateReader(movedName) {
 }
 
 async function openReader(name, idx, opts) {
+  invalidateTocSearch();
   const requestId = ++readerRequest;
   opts = opts || {};
   setTocBatchMode(false);
@@ -947,14 +956,23 @@ async function reorderChapterItem(fromIdx, toIdx) {
   }
 }
 
+let tocSearchRequest = 0;
+function invalidateTocSearch() {
+  tocSearchRequest++;
+  tocMode = 'toc';
+}
+
 async function searchNovel(q) {
   const d = readerData;
   if (!d || !q) return;
+  const request = ++tocSearchRequest;
+  const current = () => request === tocSearchRequest && readerData === d && readerActive() && tocMode === 'search';
   tocMode = 'search';
   const list = $('rd_toc_list');
   list.innerHTML = '<p class="mini" style="padding:12px">搜索中…</p>';
   try {
     const res = await api('/api/novels/' + encodeURIComponent(d.name) + '/search?q=' + encodeURIComponent(q));
+    if (!current()) return;
     const rs = res.results || [];
     if (!rs.length) { list.innerHTML = '<p class="mini" style="padding:12px">未找到「' + escapeHtml(q) + '」</p>'; return; }
     list.innerHTML = rs.map(r => `
@@ -964,19 +982,21 @@ async function searchNovel(q) {
       </button>`).join('');
     list.querySelectorAll('.toc-hit').forEach(el => {
       el.onclick = () => {
-        tocMode = 'toc';
+        if (!current()) return;
+        invalidateTocSearch();
         $('rd_toc_filter').value = '';
         renderToc('');
         gotoChapter(parseInt(el.dataset.i));
       };
     });
   } catch (e) {
+    if (!current()) return;
     list.innerHTML = '<p class="mini" style="padding:12px">搜索失败：' + escapeHtml(e.message) + '</p>';
     tocMode = 'toc';
   }
 }
 on('rd_toc_filter', 'input', () => {
-  tocMode = 'toc';
+  invalidateTocSearch();
   renderToc($('rd_toc_filter').value);
 });
 on('rd_toc_filter', 'keydown', e => {
@@ -1184,12 +1204,14 @@ document.addEventListener('keydown', e => {
 // ==================== 阅读器设定集与重命名 ====================
 const doReaderRename = () => {
   if (!readerData) return;
-  openRenameModal(readerData.name, readerData.meta.title || readerData.name, (newTitle, newName) => {
+  const d = readerData;
+  openRenameModal(d.name, d.meta.title || d.name, (newTitle, newName) => {
+    if (readerData !== d) return;
     readerData.name = newName;
     readerData.meta.title = newTitle;
     renderReader();
     syncReaderHash(newName, readerIdx, true);
-  });
+  }, d.book_id);
 };
 on('rd_rename_btn', doReaderRename);
 on('rd_rename_btn_m', doReaderRename);
@@ -1266,7 +1288,7 @@ on('bm_save', async () => {
   const b = collectBmBible();
   $('bm_status').textContent = '保存中…';
   try {
-    await api('/api/novels/' + encodeURIComponent(readerData.name) + '/bible', 'POST', { bible: b });
+    await api('/api/novels/' + encodeURIComponent(readerData.name) + '/bible', 'POST', { bible: b, book_id: readerData.book_id });
     if (readerData.meta) readerData.meta.bible = b;
     $('bm_status').textContent = '已保存！';
     toast('设定档案已保存，后续续写将以此为准');
@@ -1690,7 +1712,7 @@ function initStudioPanels() {
       try {
         const d = readerData;
         const res = await api('/api/novels/' + encodeURIComponent(name) + '/realign-numbers', 'POST', {
-          ...directoryIdentity(d)
+          ...directoryIdentity(d, null, true)
         });
         if (readerData !== d) return;
         toast(`序号对齐完成（已修正 ${res.changed_count || 0} 处）`);
@@ -1763,7 +1785,7 @@ function initStudioPanels() {
         const d = readerData;
         const res = await api('/api/novels/' + encodeURIComponent(name) + '/chapters/batch-delete', 'POST', {
           indices: sortedIndices,
-          ...directoryIdentity(d),
+          ...directoryIdentity(d, null, true),
           auto_realign: true
         });
         if (readerData !== d) return;
@@ -1804,7 +1826,7 @@ function initStudioPanels() {
       saveBibleBtn.disabled = true;
       saveBibleBtn.textContent = '保存中…';
       try {
-        await api('/api/novels/' + encodeURIComponent(readerData.name) + '/bible', 'POST', { bible });
+        await api('/api/novels/' + encodeURIComponent(readerData.name) + '/bible', 'POST', { bible, book_id: readerData.book_id });
         readerData.bible = bible;
         toast('设定档案已同步保存！');
       } catch (e) {
