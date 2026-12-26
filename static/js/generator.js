@@ -22,6 +22,7 @@ function invalidateSourceProfile() {
 }
 
 on('ct_source_title', 'input', invalidateSourceProfile);
+on('ct_start_para', 'input', invalidateSourceProfile);
 
 function continuationPayload() {
   return {
@@ -195,7 +196,9 @@ on('btn_analyze', async () => {
             if ($('btn_continue_variants')) $('btn_continue_variants').disabled = false;
             // 按书名持久化档案，刷新后自动恢复查看
             const srcTitle = source.source_title || '未命名';
-            try { localStorage.setItem('novel_profile_' + srcTitle, JSON.stringify(styleProfile)); } catch (e) {}
+            if (!source.start_para) {
+              try { localStorage.setItem('novel_profile_' + srcTitle, JSON.stringify(styleProfile)); } catch (e) {}
+            }
             const step = j.step || '';
             if (step.includes('命中缓存')) setStatus('ct_status', '分析结果已命中缓存（未重新消耗额度）');
             else if (step.includes('已沿用本书档案')) setStatus('ct_status', '已复用本书已保存的创作档案（未重新消耗额度）');
@@ -378,6 +381,7 @@ async function runVariantsFlow(payload) {
       novel_name: payload.novel_name || (payload.source_text?.trim() ? undefined : payload.source_title),
       source_title: payload.source_title,
       source_text: payload.source_text,
+      start_para: payload.start_para,
       style_profile: payload.style_profile,
       instruction: payload.instruction || payload.extra || '顺应情节推进下章',
       provider_id: payload.provider_id

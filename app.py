@@ -1063,6 +1063,25 @@ def split_source_paragraphs(text):
     return [p.strip() for p in re.split(r"\n+", text) if p.strip()]
 
 
+def _visible_source(data):
+    text = (data.get("source_text") or "").strip()
+    endpoint = _request_int(data, "start_para", 0, minimum=0)
+    if not endpoint:
+        return text
+    paragraphs = split_source_paragraphs(text.replace("\r\n", "\n").replace("\r", "\n"))
+    if endpoint > len(paragraphs):
+        raise InvalidRequestNumber("续写起点超出原作范围")
+    return "\n\n".join(paragraphs[:endpoint])
+
+
+def _branch_chapters(meta, chapters):
+    endpoint = (meta.get("job_payload") or {}).get("start_para") or 0
+    if not endpoint or not chapters or not meta.get("original_count"):
+        return chapters
+    text = _visible_source({"source_text": chapters[0]["content"], "start_para": endpoint})
+    return [dict(chapters[0], content=text), *chapters[1:]]
+
+
 def read_meta_only(path):
     """只读小说文件头部 front matter，避免整本解析（书架/档案复用等场景）。"""
     # Windows 打开的读句柄会阻止同一路径的 os.replace。
@@ -1788,15 +1807,7 @@ def run_continuation_job(job, data):
     new_instruction = (data.get("new_instruction") or "").strip()
     provider_id = data.get("provider_id")
 
-    # 截取到续写点（仅首轮使用）
-    paras = split_source_paragraphs(source_text)
-    if 0 < start_para <= len(paras):
-        context_text = "\n\n".join(paras[:start_para])
-    else:
-        context_text = source_text
-    CONTEXT_BUDGET = 16000
-    if len(context_text) > CONTEXT_BUDGET:
-        context_text = context_text[-CONTEXT_BUDGET:]
+    context_text = "" if data.get("novel_name") else _visible_source(data)
 
     novel_name = data.get("novel_name")
     if novel_name:
@@ -1810,10 +1821,15 @@ def run_continuation_job(job, data):
                 raise BookBusyError("续写目标已变化，请重新打开作品")
             meta, chapters, _ = parse_novel(path, repair=False)
         style_profile = meta.get("style_profile") or {}
+        visible = _branch_chapters(meta, chapters)
+        if visible is not chapters and not meta.get("bounded_profile"):
+            style_profile = {}
+            if "bible" not in data or data.get("_resume_round"):
+                data["bible"] = {}
         if not style_profile:
             # 原创生成的书首次续写：用已有章节自动建档案并缓存
             update_job(job, step="正在通读已有章节分析风格…")
-            src = "\n\n".join(c.get("content", "") for c in chapters)
+            src = "\n\n".join(c.get("content", "") for c in visible)
             try:
                 style_profile = analyze_style({"source_text": src, "source_title": meta.get("title", "")},
                                               provider_id=provider_id)
@@ -1846,9 +1862,13 @@ def run_continuation_job(job, data):
         path = unique_path(out_title)
         revision = None
         style_profile = data.get("style_profile")
+        if start_para:
+            style_profile = load_analysis_cache(analysis_cache_key(source_title, context_text))
+            if not style_profile:
+                data.pop("bible", None)
         if not style_profile:
             update_job(job, step="正在通读全书分析风格…")
-            style_profile = analyze_style(data, on_progress=None, provider_id=provider_id)
+            style_profile = analyze_style(dict(data, source_text=context_text), on_progress=None, provider_id=provider_id)
         instructions = []
         original_count = 0
         chapters = []
@@ -1867,6 +1887,7 @@ def run_continuation_job(job, data):
             "created": now_iso(),
             "job_payload": data,
             "style_profile": style_profile,
+            "bounded_profile": bool(start_para),
             "bible": initial_bible,
             "source_title": source_title,
             "source_author": data.get("source_author", ""),
@@ -1929,7 +1950,8 @@ def run_continuation_job(job, data):
                 _finalize_cancelled(job, path, meta, chapters, revision)
                 return
             update_job(job, step=f"正在续写第 {i} 章（本轮 {i - start + 1}/{n}）", current=i - start + 1, streaming_text="")
-            prev = context_from(chapters, budget=12000)
+            visible = _branch_chapters(meta, chapters)
+            prev = context_from(visible, budget=12000)
 
             def on_chunk(token):
                 if job.get("cancel"):
@@ -1941,7 +1963,6 @@ def run_continuation_job(job, data):
                 msgs = [
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": (
-                        (f"【原作截止位置之前的正文节选】\n{context_text or '（无原文）'}\n\n" if not chapters or (original_count and len(chapters) <= original_count) else "") +
                         f"【续写历史摘要】\n{meta.get('story_summary') or '（暂无）'}\n\n"
                         f"【前情提要】\n{prev or '（暂无）'}\n\n"
                         f"【历史续写指示】\n{hist or '（无）'}\n\n"
@@ -1960,7 +1981,7 @@ def run_continuation_job(job, data):
 
             # 策略 3：相似度熔断重试守卫（仅在有前置章节且非第一章时比对）
             if chapters:
-                prev_ch = chapters[-1]
+                prev_ch = visible[-1]
                 is_dup, sim, reason = check_chapter_duplicate(prev_ch, title_line, body)
                 if is_dup:
                     print(f"[DuplicateGuard] 检测到第 {i} 章与第 {i-1} 章严重重复 ({reason})，正在触发纠偏重试...")
@@ -1979,7 +2000,6 @@ def run_continuation_job(job, data):
                         msgs = [
                             {"role": "system", "content": sys_prompt},
                             {"role": "user", "content": (
-                                (f"【原作截止位置之前的正文节选】\n{context_text or '（无原文）'}\n\n" if not chapters or (original_count and len(chapters) <= original_count) else "") +
                                 f"【续写历史摘要】\n{meta.get('story_summary') or '（暂无）'}\n\n"
                                 f"【前情提要】\n{prev or '（暂无）'}\n\n"
                                 f"【历史续写指示】\n{hist or '（无）'}\n\n"
@@ -2083,7 +2103,8 @@ def maybe_rollup_summary(meta, chapters, job=None, provider_id=None):
 
 def run_analyze_job(job, data):
     try:
-        text = (data.get("source_text") or "").strip()
+        text = _visible_source(data)
+        data = dict(data, source_text=text)
         title = data.get("source_title") or ""
         provider_id = data.get("provider_id")
         cache_key = analysis_cache_key(title, text) if text else None
@@ -2150,8 +2171,8 @@ def run_rewrite_job(job, data):
         raise RuntimeError("章节下标越界")
 
     num = chapter_number_from(chapters[idx]["title"]) or (idx - original_count + 1)
-    prev = context_from(chapters[:idx], budget=16000)
-    style_profile = meta.get("style_profile") or {}
+    prev = context_from(_branch_chapters(meta, chapters[:idx]), budget=16000)
+    style_profile = {}  # 全书档案不具备目标章之前的来源证明
     style_text = style_profile if isinstance(style_profile, str) else json.dumps(style_profile, ensure_ascii=False, indent=1)
     naming = ""
     if isinstance(style_profile, dict):
@@ -2176,7 +2197,6 @@ def run_rewrite_job(job, data):
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": (
                 f"【本章之前的前情提要】\n{prev or '（暂无前文）'}\n\n"
-                f"【续写历史摘要】\n{meta.get('story_summary') or '（暂无）'}\n\n"
                 f"现在重写第 {num} 章，约 {per} 字。{naming_hint}"
             )},
         ]
@@ -4668,6 +4688,7 @@ def api_suggest_tropes():
 @app.post("/api/analyze-style")
 def api_analyze_style():
     data = request.get_json(force=True) or {}
+    data["source_text"] = _visible_source(data)
     try:
         profile = analyze_style(data, provider_id=data.get("provider_id"))
         return jsonify({"style_profile": profile})
@@ -4706,14 +4727,15 @@ def api_generate_variants():
                 return jsonify({"error": "隐私书架已锁定，请先输入隐私密码", "locked": True}), 403
             if chapters:
                 title = meta.get("title", p.stem)
-                last_ch = chapters[-1]
+                last_ch = _branch_chapters(meta, chapters)[-1]
                 tail_text = (last_ch.get("content") or "")[-1200:]
-                tone = (meta.get("style_profile") and meta["style_profile"].get("文风")) or ""
+                if not (meta.get("job_payload") or {}).get("start_para") and isinstance(meta.get("style_profile"), dict):
+                    tone = meta["style_profile"].get("文风", "")
 
     if not tail_text and data.get("source_text"):
-        tail_text = (data["source_text"] or "")[-1200:]
+        tail_text = _visible_source(data)[-1200:]
         title = data.get("source_title") or data.get("novel_name") or "未命名作品"
-        if data.get("style_profile") and isinstance(data["style_profile"], dict):
+        if not data.get("start_para") and isinstance(data.get("style_profile"), dict):
             tone = data["style_profile"].get("文风", "")
 
     if not tail_text:
