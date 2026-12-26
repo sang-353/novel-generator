@@ -115,3 +115,35 @@ def test_commit_then_extract_and_reject_stale_revision(monkeypatch):
         assert app._story_material(path, meta, chapters, "continuation").story.memory.gaps
     finally:
         app.release_book(path.stem, job["id"])
+
+
+def test_live_generation_uses_memory_after_long_gap(monkeypatch):
+    path = app.NOVELS_DIR / "雪夜.md"
+    meta = {"title": "雪夜", "type": "continuation", "style_profile": {"文风": "朴素"}}
+    chapters = [{"title": "第1章", "content": "甲折断了左臂。"},
+                {"title": "第2章", "content": "远方" * 6500 + "甲再次出现。"}]
+    app.write_novel(path, meta, chapters)
+    job = app.new_job("continuation", 1)
+    assert app.acquire_book(path.stem, holder=job["id"])
+    try:
+        app._remember_chapter(path, meta, chapters, app._manuscript_revision(path), job, None, 0,
+                             model=lambda _: '[{"kind":"character","value":"左臂骨折","subject":"甲",'
+                                             '"field":"伤势","evidence":"折断了左臂","known_by":["甲"]}]')
+    finally:
+        app.release_book(path.stem, job["id"])
+    calls = []
+    def gen(fn, **kw):
+        calls.append(str(fn("")))
+        return "第3章 旧伤\n甲只好用右手。"
+    monkeypatch.setattr(app, "generate_text", gen)
+    monkeypatch.setattr(app, "chat", lambda *a, **k: ("[]", "stop"))
+    job = app.new_job("continuation", 1)
+    app.run_continuation_job(job, {"novel_name": "雪夜"})
+    assert "左臂骨折" in calls[0] and "甲再次出现" in calls[0]
+    assert "远方" * 3000 not in calls[0]
+    assert job["context_usage"]["input"] <= 8000
+    assert "左臂" not in str(job["context_usage"])
+    response = app.app.test_client().post("/api/novels/雪夜/chapter/0", json={"content": "甲一切安好。"})
+    assert response.status_code == 200
+    updated, chapters, _ = app.parse_novel(path)
+    assert not app._story_material(path, updated, chapters, "continuation").story.memory.evidence

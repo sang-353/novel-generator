@@ -1680,7 +1680,7 @@ ORIGINAL_SYS = (
     "你是一位才华横溢的中文长篇小说作家。你根据用户给出的小说设定与章节大纲逐章创作正文。\n"
     "创作要求：\n"
     "1. 只输出本章正文，开头用「第X章」或「第X章 标题」作为标题行，不要输出大纲、说明或点评。\n"
-    "2. 严格遵循大纲要点，情节推进自然，人物言行符合设定，注意与前面章节的连贯与伏笔呼应。\n"
+    "2. 尊重已发生事实和作者明确要求。大纲仅作方向参考，允许人物根据经历自然改变选择。\n"
     "3. 语言贴合用户要求的风格与视角，富有画面感与感染力。\n"
     "4. 控制篇幅接近用户要求的字数。"
 )
@@ -1973,25 +1973,14 @@ def run_continuation_job(job, data):
     meta["model_used"] = get_provider_meta(provider)
     meta["provider_id"] = provider.get("id")
 
-    style_text = style_profile if isinstance(style_profile, str) else json.dumps(style_profile, ensure_ascii=False, indent=1)
-    # 章节命名规律（仿原书）
-    naming = ""
+    sys_prompt = FANFIC_SYS if mode == "fanfic" else CONTINUATION_SYS
     if isinstance(style_profile, dict):
-        nrule = style_profile.get("章节命名规律")
-        if nrule:
-            naming = json.dumps(nrule, ensure_ascii=False, indent=1)
-    naming_hint = f"\n【章节命名规律（仿照原书风格命名本章标题，若无规律则用「第X章」）】\n{naming}" if naming else ""
-
-    if mode == "fanfic":
-        sys_prompt = FANFIC_SYS + f"\n\n【创作档案】\n{style_text}"
+        style_text = json.dumps({k: style_profile[k] for k in ("文风", "语言特色", "叙事视角", "章节命名规律")
+                                 if style_profile.get(k)}, ensure_ascii=False)
     else:
-        sys_prompt = CONTINUATION_SYS + f"\n\n【创作档案】\n{style_text}"
+        style_text = str(style_profile or "")
     setup = build_continuation_setup(data)
-    if setup:
-        sys_prompt += f"\n\n【附加设定】\n{setup}"
-
-    # 历史续写指示（最近 5 条）
-    hist = "\n".join(f"{j+1}. {ins}" for j, ins in enumerate(instructions[-5:]))
+    author = tuple(x for x in (setup, *instructions[-5:]) if isinstance(x, str) and x.strip())
 
     if not acquire_book(path.stem, holder=job["id"]):
         raise BookBusyError(f"《{path.stem}》已有生成任务在进行中，请等待完成或取消后再试。")
@@ -2002,6 +1991,8 @@ def run_continuation_job(job, data):
         if pending:
             start = pending["start"] + pending["completed"]
             n = pending["target"] - pending["completed"]
+            if pending["completed"]:
+                _remember_chapter(path, meta, chapters, revision, job, provider_id, -1)
         else:
             pending = {"start": start, "target": n, "completed": 0, "mode": mode,
                        "instruction": new_instruction, "per_chapter_words": per,
@@ -2016,8 +2007,8 @@ def run_continuation_job(job, data):
                 _finalize_cancelled(job, path, meta, chapters, revision)
                 return
             update_job(job, step=f"正在续写第 {i} 章（本轮 {i - start + 1}/{n}）", current=i - start + 1, streaming_text="")
+            material = _story_material(path, meta, chapters, mode)
             visible = _branch_chapters(meta, chapters)
-            prev = context_from(visible, budget=12000)
 
             def on_chunk(token):
                 if job.get("cancel"):
@@ -2025,20 +2016,11 @@ def run_continuation_job(job, data):
                 with JOBS_LOCK:
                     job["streaming_text"] = (job.get("streaming_text") or "") + token
 
-            def mk_msgs(sofar, i=i, prev=prev):
-                msgs = [
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": (
-                        f"【续写历史摘要】\n{meta.get('story_summary') or '（暂无）'}\n\n"
-                        f"【前情提要】\n{prev or '（暂无）'}\n\n"
-                        f"【历史续写指示】\n{hist or '（无）'}\n\n"
-                        f"现在续写第 {i} 章，约 {per} 字。{naming_hint}"
-                    )},
-                ]
-                if sofar:
-                    msgs.append({"role": "assistant", "content": sofar})
-                    msgs.append({"role": "user", "content": "继续写这一章，接着上面的内容往下写，不要重复。"})
-                return msgs
+            def mk_msgs(sofar, retry=""):
+                messages, usage = compose(material, sys_prompt, f"现在续写第 {i} 章，约 {per} 字。",
+                                          author=author, style=style_text, retry=retry, sofar=sofar)
+                update_job(job, context_usage=usage)
+                return messages
 
             content = generate_text(mk_msgs, max_chars=int(per * 1.6), provider_id=provider_id, on_chunk=on_chunk)
             if job.get("cancel"):
@@ -2062,21 +2044,8 @@ def run_continuation_job(job, data):
                         f"必须顺延最新时间线，描写全新的剧情推进，并使用全新的章节标题！\n"
                     )
 
-                    def mk_retry_msgs(sofar, i=i, prev=prev):
-                        msgs = [
-                            {"role": "system", "content": sys_prompt},
-                            {"role": "user", "content": (
-                                f"【续写历史摘要】\n{meta.get('story_summary') or '（暂无）'}\n\n"
-                                f"【前情提要】\n{prev or '（暂无）'}\n\n"
-                                f"【历史续写指示】\n{hist or '（无）'}\n\n"
-                                f"{retry_hint}\n\n"
-                                f"现在续写第 {i} 章，约 {per} 字。{naming_hint}"
-                            )},
-                        ]
-                        if sofar:
-                            msgs.append({"role": "assistant", "content": sofar})
-                            msgs.append({"role": "user", "content": "继续写这一章，接着上面的内容往下写，不要重复。"})
-                        return msgs
+                    def mk_retry_msgs(sofar):
+                        return mk_msgs(sofar, retry_hint)
 
                     content = generate_text(mk_retry_msgs, max_chars=int(per * 1.6), provider_id=provider_id, on_chunk=on_chunk)
                     title_line, body = chapter_title_from(content, i)
@@ -2103,8 +2072,8 @@ def run_continuation_job(job, data):
             "ts": now_iso(),
         }]
 
-        # 滚动摘要：续写内容累计超阈值时增量压缩
-        maybe_rollup_summary(meta, chapters, job, provider_id=provider_id)
+        # 旧摘要不参与提示词。有效历史由逐章、按版本保存的记忆提供。
+        _invalidate_summary(meta)
 
         with lock_novel(path.stem):
             if job.get("cancel"):
@@ -2236,39 +2205,15 @@ def run_rewrite_job(job, data):
         raise RuntimeError("章节下标越界")
 
     num = chapter_number_from(chapters[idx]["title"]) or (idx - original_count + 1)
-    prev = context_from(_branch_chapters(meta, chapters[:idx]), budget=16000)
-    style_profile = {}  # 全书档案不具备目标章之前的来源证明
-    style_text = style_profile if isinstance(style_profile, str) else json.dumps(style_profile, ensure_ascii=False, indent=1)
-    naming = ""
-    if isinstance(style_profile, dict):
-        nrule = style_profile.get("章节命名规律")
-        if nrule:
-            naming = json.dumps(nrule, ensure_ascii=False, indent=1)
-    naming_hint = f"\n【章节命名规律（仿照原书风格命名本章标题，若无规律则用「第{num}章」）】\n{naming}" if naming else f"\n【标题】请用「第{num}章」或「第{num}章 标题」开头。"
-    twist = data.get("twist") or ""
-    extra = data.get("extra") or ""
-
-    if meta.get("type") == "fanfic":
-        sys_prompt = FANFIC_SYS + f"\n\n【创作档案】\n{style_text}"
-    else:
-        sys_prompt = CONTINUATION_SYS + f"\n\n【创作档案】\n{style_text}"
-    if twist:
-        sys_prompt += f"\n\n【同人改写设定】\n{twist}"
-    if extra:
-        sys_prompt += f"\n\n【额外要求】\n{extra}"
+    material = _story_material(p, meta, chapters, "rewrite", rewrite_at=idx + 1)
+    system = FANFIC_SYS if meta.get("type") == "fanfic" else CONTINUATION_SYS
+    author = tuple(data[key] for key in ("twist", "extra") if data.get(key))
 
     def mk_msgs(sofar):
-        msgs = [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": (
-                f"【本章之前的前情提要】\n{prev or '（暂无前文）'}\n\n"
-                f"现在重写第 {num} 章，约 {per} 字。{naming_hint}"
-            )},
-        ]
-        if sofar:
-            msgs.append({"role": "assistant", "content": sofar})
-            msgs.append({"role": "user", "content": "继续写这一章，接着上面的内容往下写，不要重复。"})
-        return msgs
+        messages, usage = compose(material, system, f"现在重写第 {num} 章，约 {per} 字。",
+                                  author=author, sofar=sofar)
+        update_job(job, context_usage=usage)
+        return messages
 
     if not acquire_book(p.stem, holder=job["id"]):
         raise BookBusyError(f"《{p.stem}》已有生成任务在进行中，请等待完成或取消后再试。")
@@ -2357,15 +2302,13 @@ def run_original_job(job, data):
                 raise JobCancelledError()
             item = outline[i] if outline else general
             plan = json.dumps(item, ensure_ascii=False) if isinstance(item, dict) else str(item)
-            prompt = (f"{setup}\n前文：{context_from(chapters)}\n"
-                      f"第{i + 1}章大纲：{plan}\n请写约{per}字。")
+            material = _story_material(path, meta, chapters, "original")
+            prompt = f"{setup}\n第{i + 1}章创作参考（可调整）：{plan}\n请写约{per}字。"
             update_job(job, current=i + 1, step=f"正在原创第 {i + 1} 章", streaming_text="")
 
             def messages(sofar):
-                result = [{"role": "system", "content": ORIGINAL_SYS}, {"role": "user", "content": prompt}]
-                if sofar:
-                    result.extend([{"role": "assistant", "content": sofar},
-                                   {"role": "user", "content": "请继续完成本章，避免重复。"}])
+                result, usage = compose(material, ORIGINAL_SYS, prompt, hint=plan, sofar=sofar)
+                update_job(job, context_usage=usage)
                 return result
 
             def on_chunk(token):
