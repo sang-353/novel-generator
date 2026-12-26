@@ -2946,7 +2946,7 @@ def _locked_novel_route(handler):
 
 
 _BUNDLE_LOCK = threading.RLock()
-_BUNDLE_SUFFIXES = (".md", ".spec.json", ".runtime.json", ".bible.json")
+_BUNDLE_SUFFIXES = (".md", ".spec.json", ".runtime.json", ".bible.json", ".memory.json")
 
 
 def _bundle_occupied(directory, stem):
