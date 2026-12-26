@@ -27,7 +27,18 @@ function setTocBatchMode(active) {
   renderToc($('rd_toc_filter') ? $('rd_toc_filter').value : '');
 }
 
+function allowDirectoryChange(d) {
+  if (!d || readerData !== d) return false;
+  if (d.tocStale || $('rd_edit_body_inp')?.pendingSave) {
+    toast(d.tocStale ? '目录版本失效，请刷新后重试' : '正在保存，请稍候');
+    return false;
+  }
+  if (isEditingChapter) cancelChapterEdit();
+  return !isEditingChapter;
+}
+
 function directoryIdentity(d, idx, includeContents = false) {
+  if (d.tocStale) throw new Error('目录版本失效，请刷新后重试');
   const identity = { book_id: d.book_id, chapter_order_revision: d.chapter_order_revision };
   if (idx != null) {
     identity.chapter_id = d.chapters[idx]?.chapter_id;
@@ -285,7 +296,7 @@ async function openReader(name, idx, opts) {
   opts = opts || {};
   setTocBatchMode(false);
   // 同一本书：只切章，不重新拉接口（目录、深层链接、生成完成回调都会走到这里）
-  if (readerData && readerData.name === name && !opts.reload && !readerData.meta?.private && readerActive()) {
+  if (readerData && !readerData.tocStale && readerData.name === name && !opts.reload && !readerData.meta?.private && readerActive()) {
     showReaderView();
     if (typeof idx === 'number' && idx !== readerIdx) gotoChapter(idx, false);
     syncReaderHash(name, readerIdx, true);
@@ -588,6 +599,7 @@ function toggleChapterEdit() {
 async function enterChapterEdit() {
   const d = readerData;
   if (!d || !d.chapters.length) return;
+  if (d.tocStale) return toast('目录版本失效，请刷新后重试');
   const idx = readerIdx;
   const c = d.chapters[idx];
   if (!c || isEditingChapter) return;
@@ -907,6 +919,7 @@ function renderToc(filterText) {
           if (!c) return;
           const t = chapterRealTitle(fromIdx);
           if (!confirm(`确定删除「${t}」？删除前会自动备份到「设置 → 章节备份」，可随时恢复。`)) return;
+          if (!allowDirectoryChange(d)) return;
           const name = d.name;
           const next = Math.max(0, fromIdx >= d.chapters.length - 1 ? fromIdx - 1 : fromIdx);
           try {
@@ -915,8 +928,8 @@ function renderToc(filterText) {
             });
             if (readerData !== d) return;
             toast('已删除「' + t + '」（已备份）');
-            readerData = null;
-            openReader(name, next);
+            d.tocStale = true;
+            openReader(name, next, {reload: true});
           } catch (err) {
             toast(err.message);
           }
@@ -1156,6 +1169,7 @@ document.addEventListener('keydown', e => {
     if (!readerData) return;
     if (liveGenNow()) { toast('本书仍在生成中，请稍候'); return; }
     closeReaderPanels();
+    if (readerData.tocStale) return toast('目录版本失效，请刷新后重试');
     openRewriteCard(readerData.name, readerIdx);
   };
   const doDeleteChapter = async () => {
@@ -1164,6 +1178,7 @@ document.addEventListener('keydown', e => {
     if (!c) return;
     const t = chapterRealTitle(readerIdx);
     if (!confirm(`确定删除「${t}」？删除前会自动备份到「设置 → 章节备份」，可恢复。`)) return;
+    if (!allowDirectoryChange(readerData)) return;
     const name = readerData.name;
     const d = readerData;
     const next = Math.max(0, readerIdx - 1);
@@ -1174,8 +1189,8 @@ document.addEventListener('keydown', e => {
       if (readerData !== d) return;
       toast('已删除「' + t + '」（已备份）');
       closeReaderPanels();
-      readerData = null;                       // 章节数已变，强制重新拉取
-      openReader(name, next);
+      d.tocStale = true;
+      openReader(name, next, {reload: true});
     } catch (e) { toast(e.message); }
   };
   on('rd_rewrite_m', doRewrite);
@@ -1265,35 +1280,62 @@ on('btn_add_bm_char', () => {
   renderBmCharCards(b.characters);
 });
 
+let bibleSession = null;
+
 async function openReaderBibleModal() {
   if (!readerData) return;
+  const d = readerData;
+  const session = bibleSession = { d, ready: false };
+  const save = $('bm_save');
+  if (save) save.disabled = true;
+  for (const id of ['bm_setting', 'bm_conflict', 'bm_tone']) {
+    const input = $(id);
+    if (input) input.value = '';
+  }
+  renderBmCharCards([]);
   $('bm_title').textContent = '《' + (readerData.meta.title || readerData.name) + '》设定档案 (Bible)';
   $('bm_status').textContent = '加载中…';
-  openModal('bible_modal', { mask: false, esc: true });
+  openModal('bible_modal', { mask: false, esc: true, onClose: () => {
+    if (bibleSession === session) bibleSession = null;
+  } });
   try {
     const res = await api('/api/novels/' + encodeURIComponent(readerData.name) + '/bible');
+    if (readerData !== d || bibleSession !== session) return;
     const b = (res && res.bible) || {};
     $('bm_setting').value = b.setting || '';
     $('bm_conflict').value = b.conflict || '';
     $('bm_tone').value = b.tone || '';
     renderBmCharCards(b.characters || []);
+    session.ready = true;
+    if (save) save.disabled = false;
     $('bm_status').textContent = '';
   } catch (e) {
+    if (readerData !== d || bibleSession !== session) return;
     $('bm_status').textContent = '加载失败：' + e.message;
   }
 }
 
 on('bm_save', async () => {
-  if (!readerData) return;
+  const session = bibleSession;
+  if (!session?.ready || session.d !== readerData) return;
+  session.ready = false;
+  const save = $('bm_save');
+  if (save) save.disabled = true;
   const b = collectBmBible();
   $('bm_status').textContent = '保存中…';
   try {
     await api('/api/novels/' + encodeURIComponent(readerData.name) + '/bible', 'POST', { bible: b, book_id: readerData.book_id });
+    if (session !== bibleSession || session.d !== readerData) return;
     if (readerData.meta) readerData.meta.bible = b;
     $('bm_status').textContent = '已保存！';
     toast('设定档案已保存，后续续写将以此为准');
-    setTimeout(() => { closeModal('bible_modal'); $('bm_status').textContent = ''; }, 600);
+    setTimeout(() => {
+      if (session === bibleSession && session.d === readerData) closeModal('bible_modal');
+    }, 600);
   } catch (e) {
+    if (session !== bibleSession || session.d !== readerData) return;
+    session.ready = true;
+    if (save) save.disabled = false;
     $('bm_status').textContent = '保存失败：' + e.message;
   }
 });
@@ -1708,6 +1750,7 @@ function initStudioPanels() {
     realignBtn.onclick = async () => {
       if (!readerData) return;
       if (!confirm('确定自动对齐全书所有章节序号？（将消除跳号与重复，保持副标题与正文首行同步）')) return;
+      if (!allowDirectoryChange(readerData)) return;
       const name = readerData.name;
       try {
         const d = readerData;
@@ -1716,8 +1759,8 @@ function initStudioPanels() {
         });
         if (readerData !== d) return;
         toast(`序号对齐完成（已修正 ${res.changed_count || 0} 处）`);
-        readerData = null;
-        openReader(name, readerIdx);
+        d.tocStale = true;
+        openReader(name, readerIdx, {reload: true});
       } catch (e) {
         toast('对齐失败：' + e.message);
       }
@@ -1780,6 +1823,7 @@ function initStudioPanels() {
       const count = tocSelectedIndices.size;
       const sortedIndices = Array.from(tocSelectedIndices).sort((a, b) => a - b);
       if (!confirm(`确定批量删除选中的 ${count} 个章节？删除前会自动备份到「设置 → 章节备份」，删除后将自动对齐剩余章节序号。`)) return;
+      if (!allowDirectoryChange(readerData)) return;
       const name = readerData.name;
       try {
         const d = readerData;
@@ -1791,9 +1835,9 @@ function initStudioPanels() {
         if (readerData !== d) return;
         toast(`批量删除成功，已移除 ${res.deleted_count || count} 章并对齐序号（已备份）`);
         setTocBatchMode(false);
-        readerData = null;
+        d.tocStale = true;
         const safeIdx = Math.max(0, Math.min(readerIdx, (res.remaining_count || 1) - 1));
-        openReader(name, safeIdx);
+        openReader(name, safeIdx, {reload: true});
       } catch (e) {
         toast('批量删除失败：' + e.message);
       }
@@ -2106,12 +2150,18 @@ async function runSearchReplace(previewOnly = true) {
         toast(`全书替换成功！共替换 ${res.total_matches} 处`);
         // 旧预取请求仍持有原章节对象，替换对象后迟到的响应无法污染新缓存。
         chapterFetchPromises.clear();
-        d.chapters = d.chapters.map(({ title, volume, words }) => ({ title, volume, words }));
+        d.tocStale = true;
+        d.chapters = d.chapters.map(({content, ...entry}) => entry);
         try {
           const toc = await api('/api/novels/' + encodeURIComponent(d.name) + '?toc=1');
           if (readerData !== d || isEditingChapter) return;
           chapterFetchPromises.clear();
-          Object.assign(d, toc);
+          if (!toc.chapter_order_revision || !Array.isArray(toc.chapters) ||
+              (d.book_id && toc.book_id !== d.book_id) ||
+              toc.chapters.some(ch => !ch.content_revision || (d.book_id && !ch.chapter_id))) {
+            throw new Error('目录版本不完整');
+          }
+          Object.assign(d, toc, {tocStale: false});
           readerIdx = Math.min(readerIdx, Math.max(0, d.chapters.length - 1));
           const idx = readerIdx;
           await ensureChapterContent(d.name, idx);
