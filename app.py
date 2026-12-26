@@ -54,6 +54,7 @@ CONFIG_FILE = Path(os.environ.get("NOVEL_CONFIG_FILE", DATA_DIR / "config.json")
 NOVELS_DIR.mkdir(parents=True, exist_ok=True)
 
 app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
+app.config["VERSION"] = "1.0.0"
 
 # ---------------------------------------------------------------------------
 # 配置（多 provider：每个大模型 API 一个配置项）
@@ -5007,7 +5008,7 @@ app.register_blueprint(original_studio_bp)
 if __name__ == "__main__":
     host = (os.environ.get("NOVEL_HOST") or "127.0.0.1").strip()
     port = int(os.environ.get("NOVEL_PORT") or 8000)
-    print(f"NovelStudio 已启动： http://127.0.0.1:{port}")
+    print(f"NovelStudio v{app.config['VERSION']} 开发版已启动：http://127.0.0.1:{port}")
     if host not in ("127.0.0.1", "localhost"):
         print("局域网访问已开启，同一 Wi-Fi 下手机浏览器可打开：")
         for u in _lan_urls(port):
