@@ -466,7 +466,7 @@ def update_story_state_after_chapter(
 
     prompt = (
         f"【已有前情摘要】：\n{curr_summary[-1000:] if curr_summary else '（无）'}\n\n"
-        f"【最新章节正文】：\n《{chapter_title}》\n{chapter_content[:2500]}\n\n"
+        f"【最新章节正文】：\n《{chapter_title}》\n{chapter_content}\n\n"
         "请对本章发生的故事进行微型增量抽取，输出 JSON 格式：\n"
         "{\n"
         '  "summary_delta": "本章核心事件提炼 (80-150 字，谁做了什么、产生了什么结果)",\n'

@@ -49,3 +49,33 @@ def test_branch_followup_and_rewrite_do_not_see_future(monkeypatch):
     assert all("FUTURE_ONLY" not in c for c in calls)
     assert all("新增正文" not in c for c in calls[-2:])
     assert "第二段" in calls[0] and "第二段" in calls[-1]
+
+
+def test_rollup_no_skip_on_long_round(monkeypatch):
+    calls = []
+    def model(msgs, **kwargs):
+        calls.append(msgs[-1]["content"])
+        return "连续摘要", "stop"
+    monkeypatch.setattr(app, "chat", model)
+    chapters = [{"title": f"mark-{i:02}", "content": "文" * 3000} for i in range(12)]
+    meta = {}
+    app.maybe_rollup_summary(meta, chapters)
+    assert all(c["title"] in "".join(calls) for c in chapters)
+    assert meta["summary_upto"] == 12
+    calls.clear()
+    meta = {}
+    monkeypatch.setattr(app, "chat", lambda *a, **k: ("半句", "length"))
+    app.maybe_rollup_summary(meta, chapters)
+    assert not meta.get("summary_upto")
+
+
+def test_legacy_state_includes_tail(monkeypatch):
+    from original_studio import engine
+    calls = []
+    def model(msgs, **kwargs):
+        calls.append(str(msgs))
+        return "{}", "stop"
+    monkeypatch.setattr(engine, "chat", model)
+    monkeypatch.setattr(engine, "save_novel_runtime", lambda *args: None)
+    engine.update_story_state_after_chapter("样本", "开篇", "文" * 3200 + "章末转折", 1, runtime={})
+    assert "章末转折" in calls[0]

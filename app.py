@@ -2079,26 +2079,23 @@ def maybe_rollup_summary(meta, chapters, job=None, provider_id=None):
     if job:
         update_job(job, step="正在压缩前文…")
     old_summary = meta.get("story_summary") or ""
-    new_text = "\n\n".join(f"【{c['title']}】\n{c['content']}" for c in new_chapters)
-    if len(new_text) > 20000:
-        new_text = new_text[-20000:]
-    user = (
-        f"这是小说续写内容的历史摘要：\n{old_summary or '（暂无）'}\n\n"
-        f"新增的续写章节如下：\n{new_text}\n\n"
-        "请输出更新后的续写内容摘要（中文，800 字以内）：当前剧情进行到哪、人物状态、"
-        "已埋下的伏笔、最近发生的关键事件。只输出摘要正文，不要其他内容。"
-    )
-    try:
-        content, _ = chat(
-            [{"role": "system", "content": "你是一位小说剧情摘要专家，负责维护一部连载小说的最新剧情摘要。"},
-             {"role": "user", "content": user}],
-            max_tokens=1500,
-            provider_id=provider_id,
-        )
-        meta["story_summary"] = content.strip()
-        meta["summary_upto"] = upto + len(new_chapters)
-    except Exception:
-        pass  # 摘要失败不影响主流程
+    for chapter in new_chapters:
+        body = chapter["content"]
+        for offset in range(0, len(body), 16000):
+            if job and job.get("cancel"):
+                return
+            text = f"历史摘要：{old_summary}\n【{chapter['title']}】\n{body[offset:offset + 16000]}"
+            try:
+                result, reason = chat([
+                    {"role": "system", "content": "更新连载摘要，保留因果、人物状态和伏笔，限800字。"},
+                    {"role": "user", "content": text}], max_tokens=1500, provider_id=provider_id)
+            except RuntimeError:
+                return
+            if reason != "stop" or not result.strip():
+                return
+            old_summary = result.strip()
+        upto += 1
+        meta.update(story_summary=old_summary, summary_upto=upto)
 
 
 def run_analyze_job(job, data):
