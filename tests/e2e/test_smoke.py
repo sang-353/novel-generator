@@ -70,10 +70,15 @@ def test_smoke_page_load_and_views_navigation(page, live_server):
 
 
 def _button_state_after_click(original):
-    # 用点击前的元素句柄，避免 :visible 的序号漂移或等待已消失的按钮。
-    if not original.is_visible():
-        return "detached", False
-    return original.get_attribute("class") or "", original.is_disabled()
+    # 一次读取点击前的原节点，避免列表重绘把可见性和禁用状态分到两个时刻。
+    return tuple(original.evaluate("""el => {
+        const rect = el.getBoundingClientRect();
+        if (!el.isConnected || !rect.width || !rect.height ||
+            !el.checkVisibility({visibilityProperty: true})) return ["detached", false];
+        const aria = el.closest("[aria-disabled]");
+        return [el.getAttribute("class") || "", el.matches(":disabled") ||
+                aria?.getAttribute("aria-disabled")?.toLowerCase() === "true"];
+    }"""))
 
 
 @pytest.mark.parametrize("change", ["hide", "replace"])
@@ -89,6 +94,50 @@ def test_button_probe_keeps_original_identity(page, change):
     start = time.monotonic()
     assert _button_state_after_click(original) == ("detached", False)
     assert time.monotonic() - start < 5
+
+
+def test_button_snapshot_during_repaint(page):
+    page.set_content('<button class="ghost" disabled>恢复</button>')
+    original = page.locator("button").element_handle()
+
+    class RepaintAfterRead:
+        """在首次浏览器读取结束时重绘，稳定复现两个 RPC 之间的竞争。"""
+        repainted = False
+
+        def __getattr__(self, name):
+            def read(*args):
+                result = getattr(original, name)(*args)
+                if not self.repainted:
+                    self.repainted = True
+                    original.evaluate("""el => el.outerHTML = '<button class="new">替换</button>'""")
+                return result
+            return read
+
+    assert _button_state_after_click(RepaintAfterRead()) == ("ghost", True)
+    assert _button_state_after_click(original) == ("detached", False)
+    assert _button_state_after_click(page.locator("button").element_handle()) == ("new", False)
+
+
+def test_backup_restore_repaints_and_restores_content(page, live_server):
+    monitor = PageMonitor(page, "restore_probe")
+    title = ensure_sample_novel(page, live_server, "恢复重绘验证")
+    url = f"{live_server}/api/novels/{urllib.parse.quote(title)}/chapter/0"
+    before = page.request.get(url).json()
+    assert page.request.post(url, data={"content": "已改稿", "content_revision": before["content_revision"]}).ok
+    assert page.request.get(url).json()["content"] == "已改稿"
+    page.goto(f"{live_server}/#settings")
+    button = page.locator("#ch_backup_list .trash-row").filter(has_text=title).locator("[data-act=restore]").first
+    button.wait_for(state="visible")
+    original = button.element_handle()
+    page.once("dialog", lambda dialog: dialog.accept())
+    with page.expect_response(lambda r: "/api/trash/chapters/" in r.url and r.url.endswith("/restore")) as response:
+        button.click()
+    assert response.value.ok and response.value.json()["ok"]
+    original.wait_for_element_state("hidden")
+    restored = page.request.get(url).json()
+    assert restored["chapter_id"] == before["chapter_id"]
+    assert restored["content"] == before["content"]
+    monitor.assert_no_errors("恢复后重读正文")
 
 
 def test_smoke_visible_buttons_click_response(page, live_server):
