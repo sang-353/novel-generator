@@ -770,7 +770,7 @@ class StageRunner:
                         material, ORIGINAL_SYS.replace("开头用「第X章」或「第X章 标题」作为标题行，", ""), task, author=(setting,), direction=direction,
                         hint=clues, sofar=sofar, locked=not beat.get("automatic"),
                         characters=tuple(str(c["name"]) for c in [protagonist, *cast] if c.get("name")),
-                        invalidated_by=beat.get("invalidated_by") or ())
+                        invalidated_by=beat.get("invalidated_by") or (), upcoming=beats[offset:offset+2])
                     return messages
 
                 def on_token(token):

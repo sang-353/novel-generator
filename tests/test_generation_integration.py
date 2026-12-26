@@ -236,3 +236,18 @@ def test_stage_after_edit_ignores_obsolete_runtime(monkeypatch):
     state = engine.load_novel_runtime(name)["story_state"]
     assert "旧版摘要" not in state["rolling_summary"]
     assert "后续摘要" in state["rolling_summary"]
+
+
+def test_three_chapter_window_excludes_obsolete_and_locked_future():
+    from tests import generation_samples as s
+    from generation_core.timeline import VisibleMaterial
+    material = VisibleMaterial(s.STORY, tuple((ref, "现稿") for ref in s.CHAPTERS), None)
+    future = [{"summary":"未读来信", "automatic":True, "invalidated_by":[s.LETTER.text]},
+              {"summary":"探望故人", "automatic":True},
+              {"summary":"窗口之外", "automatic":True}]
+    msgs, _ = app.compose(material, "创作", "继续", direction="甲读信", upcoming=future)
+    assert "甲读信" in str(msgs) and "探望故人" in str(msgs)
+    assert "未读来信" not in str(msgs) and "窗口之外" not in str(msgs)
+    future[1]["automatic"] = False
+    msgs, _ = app.compose(material, "创作", "继续", direction="甲读信", upcoming=future)
+    assert "探望故人" not in str(msgs)

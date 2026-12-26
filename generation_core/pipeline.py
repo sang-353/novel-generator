@@ -31,7 +31,7 @@ def _estimate(text):
 
 
 def compose(material, system, task, *, author=(), direction="", hint="", characters=(),
-            style="", retry="", sofar="", invalidated_by=(), locked=False):
+            style="", retry="", sofar="", invalidated_by=(), locked=False, upcoming=()):
     story = material.story
     view = story.memory
     scope = view.scope
@@ -57,6 +57,14 @@ def compose(material, system, task, *, author=(), direction="", hint="", charact
     if direction:
         plan = PlanAdvice(scope, direction, "locked" if locked else "automatic")
         beats = (Beat(plan, tuple(invalidated_by)),)
+    for item in upcoming[:2]:
+        # 仅以自动建议作远景。人工节拍在轮到该章时才作为要求。
+        summary = item.get("summary")
+        if not item.get("automatic") or not summary or item.get("is_generated") or item.get("deleted"):
+            beats += (Beat(None),)
+            continue
+        text = f"后续章节备选方向，本章不必实现：{summary}"
+        beats += (Beat(PlanAdvice(scope, text, "automatic"), tuple(item.get("invalidated_by") or ())),)
     advice = derive_advice(story, beats)
     if any(a.conflict for a in advice):
         raise ValueError("作者指定的情节与已发生事实冲突，请核对后再生成")
