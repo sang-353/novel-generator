@@ -1,5 +1,11 @@
 # 配置文件与个人凭据（绝不提交）
 config.json
+config.json.*
+config.*.json
+!config.example.json
+.env
+.env.*
+!.env.example
 *.env
 *.pem
 *.key
@@ -10,6 +16,17 @@ HANDOFF.md
 # 小说数据、生成正文与爬虫产物（绝不提交任何小说与创作）
 novels/
 analysis_cache/
+_drafts/
+_trash/
+*.memory.json
+*.runtime.json
+*.spec.json
+*.bible.json
+*.epub
+*.zip
+*.tmp
+*.log
+*.log.*
 *.txt
 !requirements.txt
 !requirements*.txt
