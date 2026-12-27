@@ -1231,8 +1231,20 @@ const doReaderRename = () => {
 on('rd_rename_btn', doReaderRename);
 on('rd_rename_btn_m', doReaderRename);
 
+function normalizeBibleCharacter(value) {
+  if (typeof value === 'string') {
+    const [name, ...desc] = value.split('：');
+    return {name, desc: desc.join('：')};
+  }
+  const c = value || {};
+  return {...c, name: c.name ?? c.姓名 ?? '', role: c.role ?? c.身份 ?? '',
+          desc: c.desc ?? c.identity ?? c.personality ?? c.性格 ?? '', goal: c.goal ?? c.目标 ?? ''};
+}
+
 function renderBmCharCards(chars) {
   const box = $('bm_chars');
+  if (!box) return;
+  chars = Array.isArray(chars) ? chars.map(normalizeBibleCharacter) : [];
   if (!chars.length) {
     box.innerHTML = '<p class="mini" style="color:var(--muted);padding:8px 0;">暂无角色档案，点击「+ 添加角色」进行补充</p>';
     return;
@@ -1251,6 +1263,7 @@ function renderBmCharCards(chars) {
     </div>`).join('');
   box.querySelectorAll('.char-card').forEach(card => {
     const idx = parseInt(card.dataset.idx);
+    card.bibleCharacter = chars[idx];
     card.querySelector('[data-act=del-char]').onclick = () => {
       const b = collectBmBible();
       b.characters.splice(idx, 1);
@@ -1261,12 +1274,14 @@ function renderBmCharCards(chars) {
 
 function collectBmBible() {
   const chars = [...$('bm_chars').querySelectorAll('.char-card')].map(card => ({
+    ...card.bibleCharacter,
     name: card.querySelector('.char-name').value.trim(),
     role: card.querySelector('.char-role').value.trim(),
     desc: card.querySelector('.char-desc').value.trim(),
     goal: card.querySelector('.char-goal').value.trim(),
-  })).filter(c => c.name || c.role || c.desc);
+  })).filter(c => c.name || c.role || c.desc || c.goal);
   return {
+    ...readerData?.meta?.bible,
     setting: $('bm_setting').value.trim(),
     characters: chars,
     conflict: $('bm_conflict').value.trim(),
@@ -1326,7 +1341,9 @@ on('bm_save', async () => {
   try {
     await api('/api/novels/' + encodeURIComponent(readerData.name) + '/bible', 'POST', { bible: b, book_id: readerData.book_id });
     if (session !== bibleSession || session.d !== readerData) return;
+    readerData.bible = b;
     if (readerData.meta) readerData.meta.bible = b;
+    syncStudioBible();
     $('bm_status').textContent = '已保存！';
     toast('设定档案已保存，后续续写将以此为准');
     setTimeout(() => {
@@ -1861,7 +1878,9 @@ function initStudioPanels() {
   if (saveBibleBtn) {
     saveBibleBtn.onclick = async () => {
       if (!readerData) return;
+      const d = readerData;
       const bible = {
+        ...d.meta?.bible,
         setting: $('ast_bible_setting') ? $('ast_bible_setting').value.trim() : '',
         conflict: $('ast_bible_conflict') ? $('ast_bible_conflict').value.trim() : '',
         tone: $('ast_bible_tone') ? $('ast_bible_tone').value.trim() : '',
@@ -1871,7 +1890,9 @@ function initStudioPanels() {
       saveBibleBtn.textContent = '保存中…';
       try {
         await api('/api/novels/' + encodeURIComponent(readerData.name) + '/bible', 'POST', { bible, book_id: readerData.book_id });
-        readerData.bible = bible;
+        if (readerData !== d) return;
+        d.bible = bible;
+        if (d.meta) d.meta.bible = bible;
         toast('设定档案已同步保存！');
       } catch (e) {
         toast('保存设定失败：' + e.message);
@@ -1885,11 +1906,14 @@ function initStudioPanels() {
   const addCharBtn = $('btn_add_ast_char');
   if (addCharBtn) {
     addCharBtn.onclick = () => {
+      const d = readerData;
       showCharBlueprintModal((name, desc) => {
+        if (!d || readerData !== d) return;
         const list = $('ast_bible_chars');
         if (list) {
           const card = document.createElement('div');
           card.className = 'ast-char-card';
+          card.bibleCharacter = {name, desc};
           card.innerHTML = `<div class="ast-char-name">${escapeHtml(name)}</div><div class="ast-char-desc">${escapeHtml(desc)}</div>`;
           list.appendChild(card);
         }
@@ -2050,12 +2074,12 @@ function syncStudioBible() {
   const list = $('ast_bible_chars');
   if (list) {
     list.innerHTML = '';
-    const chars = bible.characters || [];
+    const chars = Array.isArray(bible.characters) ? bible.characters : [];
     chars.forEach(c => {
       const card = document.createElement('div');
       card.className = 'ast-char-card';
-      const name = typeof c === 'string' ? c.split('：')[0] : (c.name || '角色');
-      const desc = typeof c === 'string' ? (c.split('：')[1] || '') : (c.identity || c.personality || '');
+      card.bibleCharacter = normalizeBibleCharacter(c);
+      const {name, desc} = card.bibleCharacter;
       card.innerHTML = `<div class="ast-char-name">${escapeHtml(name)}</div><div class="ast-char-desc">${escapeHtml(desc)}</div>`;
       list.appendChild(card);
     });
@@ -2065,19 +2089,7 @@ function syncStudioBible() {
 function collectStudioBibleChars() {
   const list = $('ast_bible_chars');
   if (!list) return [];
-  const cards = list.querySelectorAll('.ast-char-card');
-  const res = [];
-  cards.forEach(card => {
-    const nameEl = card.querySelector('.ast-char-name');
-    const descEl = card.querySelector('.ast-char-desc');
-    if (nameEl) {
-      res.push({
-        name: nameEl.textContent.trim(),
-        identity: descEl ? descEl.textContent.trim() : ''
-      });
-    }
-  });
-  return res;
+  return Array.from(list.querySelectorAll('.ast-char-card'), card => ({...card.bibleCharacter}));
 }
 
 async function runSearchReplace(previewOnly = true) {

@@ -11,7 +11,7 @@ function switchView(name) {
   document.querySelectorAll('header .nav').forEach(b => b.classList.toggle('active', b.dataset.view === name));
   document.querySelectorAll('section.view').forEach(s => s.classList.toggle('active', s.id === 'view-' + name));
   if (name === 'library') { loadLibrary(); loadPrivateShelf(); }
-  if (name === 'settings') { loadSettings(); loadPrivacyState(); }
+  if (name === 'settings') { loadSettings(); loadPrivacyState(); loadPromptSettings(); }
   if (name === 'original' || name === 'continuation') loadProviderSelects();
   if (name === 'continuation') {
     if (typeof loadExistingNovelsIntoContinuation === 'function') loadExistingNovelsIntoContinuation();
@@ -72,7 +72,6 @@ document.querySelectorAll('input, select, textarea').forEach(el => {
     el.setAttribute('autocomplete', el.type === 'password' ? 'new-password' : 'off');
   }
 });
-onHashChange();
 loadLibrary();
 updateLibTrashBadge();
 on('lib_refresh_btn', () => { loadLibrary(); updateLibTrashBadge(); });
@@ -226,15 +225,5 @@ function initPromptSettings() {
   }
 }
 
-// Hook into switchView
-const origSwitchView = window.switchView;
-if (typeof origSwitchView === 'function') {
-  window.switchView = function(name) {
-    origSwitchView(name);
-    if (name === 'settings') {
-      loadPromptSettings();
-    }
-  };
-}
-
 initPromptSettings();
+onHashChange();

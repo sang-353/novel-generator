@@ -250,10 +250,9 @@ function initCharBlueprintModal() {
       return;
     }
 
+    const save = charBlueprintCallback;
     closeModal('char_blueprint_modal');
-    if (typeof charBlueprintCallback === 'function') {
-      charBlueprintCallback(name, desc);
-    }
+    if (typeof save === 'function') save(name, desc);
   });
 
   const nameInp = $('cb_name_inp');
@@ -324,12 +323,11 @@ function initSecurityPasswordModal() {
       if (inp) inp.focus();
       return;
     }
+    const resolve = securityPwdResolve;
+    securityPwdResolve = null;
+    inp.value = '';
     closeModal('security_pwd_modal');
-    if (securityPwdResolve) {
-      const fn = securityPwdResolve;
-      securityPwdResolve = null;
-      fn(val);
-    }
+    if (resolve) resolve(val);
   };
 
   on('sec_pwd_confirm_btn', doConfirm);

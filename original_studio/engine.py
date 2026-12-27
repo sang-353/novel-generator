@@ -17,6 +17,7 @@ from app import (
     book_busy,
     chat,
     _story_material,
+    build_style_instruction,
     _remember_chapter,
     compose,
     extract_json,
@@ -754,6 +755,7 @@ class StageRunner:
                 per_words = int(spec.get("meta", {}).get("target_words_per_chapter") or 2500)
                 protagonist = spec.get("protagonist") or {}
                 direction = str(beat.get("summary") or "")
+                style_rule = build_style_instruction()
                 focus = direction + (material.chapters[-1][1][-1200:] if material.chapters else "")
                 cast = [c for c in spec.get("characters", []) if isinstance(c, dict)
                         and c.get("name") and str(c["name"]) in focus]
@@ -767,7 +769,8 @@ class StageRunner:
 
                 def writing_messages(sofar):
                     messages, self.context_usage = compose(
-                        material, ORIGINAL_SYS.replace("开头用「第X章」或「第X章 标题」作为标题行，", ""), task, author=(setting,), direction=direction,
+                        material, ORIGINAL_SYS.replace("开头用「第X章」或「第X章 标题」作为标题行，", ""), task,
+                        author=(setting, style_rule) if style_rule.strip() else (setting,), direction=direction,
                         hint=clues, sofar=sofar, locked=not beat.get("automatic"),
                         characters=tuple(str(c["name"]) for c in [protagonist, *cast] if c.get("name")),
                         invalidated_by=beat.get("invalidated_by") or (), upcoming=beats[offset:offset+2])

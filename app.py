@@ -1891,6 +1891,10 @@ def run_continuation_job(job, data):
             if data.get("_target_revision", revision) != revision:
                 raise BookBusyError("续写目标已变化，请重新打开作品")
             meta, chapters, _ = parse_novel(path, repair=False)
+        if meta.get("type") == "fanfic":
+            mode = "fanfic"
+            if not data.get("twist"):
+                data["twist"] = (meta.get("job_payload") or {}).get("twist", "")
         style_profile = meta.get("style_profile") or {}
         visible = _branch_chapters(meta, chapters)
         if visible is not chapters and not meta.get("bounded_profile"):
@@ -1985,7 +1989,7 @@ def run_continuation_job(job, data):
     else:
         style_text = str(style_profile or "")
     setup = build_continuation_setup(data)
-    author = tuple(x for x in (setup, *instructions[-5:]) if isinstance(x, str) and x.strip())
+    author = tuple(x for x in (setup, build_style_instruction(), *instructions[-5:]) if isinstance(x, str) and x.strip())
 
     if not acquire_book(path.stem, holder=job["id"]):
         raise BookBusyError(f"《{path.stem}》已有生成任务在进行中，请等待完成或取消后再试。")
@@ -2141,6 +2145,16 @@ def maybe_rollup_summary(meta, chapters, job=None, provider_id=None):
 
 
 def run_analyze_job(job, data):
+    def finish(result, step, message, key=None):
+        # 与取消接口共用锁。被接受的取消不会再发布结果或写入缓存。
+        with lock_novel(job.get("novel_name")):
+            if job.get("cancel"):
+                raise JobCancelledError()
+            if key:
+                save_analysis_cache(key, result)
+            update_job(job, status="done", step=step, message=message,
+                       result=result, chars_done=0, chars_total=0, eta=0)
+
     try:
         text = _visible_source(data)
         data = dict(data, source_text=text)
@@ -2152,9 +2166,7 @@ def run_analyze_job(job, data):
         if cache_key:
             cached = load_analysis_cache(cache_key)
             if cached:
-                update_job(job, status="done", step="分析完成（命中缓存）",
-                           message="直接使用已缓存的分析结果",
-                           result=cached, chars_done=0, chars_total=0, eta=0)
+                finish(cached, "分析完成（命中缓存）", "直接使用已缓存的分析结果")
                 return
 
         if job.get("cancel"):
@@ -2164,9 +2176,7 @@ def run_analyze_job(job, data):
         # 提交原文时只认正文缓存，避免同名修订稿复用旧档案。
         existing = None if text else find_existing_profile(title)
         if existing:
-            update_job(job, status="done", step="已沿用本书档案",
-                       message="已复用本书已保存的创作档案（未重新消耗额度）",
-                       result=existing, chars_done=0, chars_total=0, eta=0)
+            finish(existing, "已沿用本书档案", "已复用本书已保存的创作档案（未重新消耗额度）")
             return
 
         def on_progress(done, total, chars_done=0, chars_total=0, eta=0):
@@ -2178,14 +2188,15 @@ def run_analyze_job(job, data):
 
         profile = analyze_style(data, on_progress=on_progress, provider_id=provider_id,
                                 cancel_check=lambda: bool(job.get("cancel")))
-        if cache_key:
-            save_analysis_cache(cache_key, profile)
-        update_job(job, status="done", step="分析完成", message="全书通读完成",
-                   result=profile, chars_done=0, chars_total=0, eta=0)
+        finish(profile, "分析完成", "全书通读完成", cache_key)
     except JobCancelledError:
         update_job(job, status="cancelled", step="已取消", message="任务已取消")
     except Exception as e:
-        update_job(job, status="error", step="失败", message=str(e), error=str(e))
+        with lock_novel(job.get("novel_name")):
+            if job.get("cancel"):
+                update_job(job, status="cancelled", step="已取消", message="任务已取消")
+            else:
+                update_job(job, status="error", step="失败", message=str(e), error=str(e))
 
 
 def run_rewrite_job(job, data):
@@ -2212,7 +2223,10 @@ def run_rewrite_job(job, data):
     num = chapter_number_from(chapters[idx]["title"]) or (idx - original_count + 1)
     material = _story_material(p, meta, chapters, "rewrite", rewrite_at=idx + 1)
     system = FANFIC_SYS if meta.get("type") == "fanfic" else CONTINUATION_SYS
-    author = tuple(data[key] for key in ("twist", "extra") if data.get(key))
+    twist = data.get("twist")
+    if not twist and meta.get("type") == "fanfic":
+        twist = (meta.get("job_payload") or {}).get("twist")
+    author = tuple(x for x in (twist, data.get("extra"), build_style_instruction()) if x and x.strip())
 
     def mk_msgs(sofar):
         messages, usage = compose(material, system, f"现在重写第 {num} 章，约 {per} 字。",
@@ -2301,7 +2315,7 @@ def run_original_job(job, data):
         update_job(job, novel_name=path.stem)
         meta.update(model_used=get_provider_meta(provider), provider_id=provider["id"])
         meta.pop("error", None)
-        setup = build_original_setup(data)
+        setup = build_original_setup(data) + build_style_instruction()
         for i in range(len(chapters), job["total"]):
             if job.get("cancel"):
                 raise JobCancelledError()
@@ -4898,6 +4912,8 @@ def api_generate():
         data["chapters"] = n
         job = new_job("original", n)
     elif mode in ("continuation", "fanfic"):
+        if data.get("novel_name") and target_meta.get("type") == "fanfic":
+            mode = data["mode"] = "fanfic"
         n = _request_int(data, "chapters", 1)
         job = new_job(mode, n)
     else:
