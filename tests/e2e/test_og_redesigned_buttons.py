@@ -1004,3 +1004,261 @@ def test_runner_keeps_own_draft_identity(page, live_server):
     page.evaluate("sources[0].handlers.cancelled({})")
     page.evaluate("loadDemo('fantasy')")
     assert page.input_value("#val_title") != title
+
+
+def test_stage_expected_chapters_display_and_put_sync(page, live_server):
+    """A1: 分卷预估章数在页面显示、本地草稿与 PUT /spec 载荷中必须保持一致，不得被硬编码 6/8 覆盖。"""
+    captured_puts = []
+
+    def handle_spec(route):
+        if route.request.method == "PUT":
+            captured_puts.append(route.request.post_data_json)
+            route.fulfill(status=200, content_type="application/json", body=json.dumps({"code": 200, "data": {}}))
+            return
+        route.continue_()
+
+    page.route("**/api/novel/original/spec", handle_spec)
+    page.goto(live_server)
+    page.wait_for_selector("#view-original.active")
+
+    # 载入合成大纲：第 1 卷 9 章、第 2 卷 12 章、第 3 卷 14 章、第 4 卷无预估
+    page.evaluate("""() => {
+      const draft = {
+        novelId: '预估一致性验证',
+        activeStation: 3,
+        currentStageIndex: 1,
+        spec: {
+          schema_version: '2.0.0',
+          locked_fields: [],
+          meta: { title: '预估一致性验证', genre: '都市言情' },
+          ideation: { logline: '测试预估章数一致性' },
+          worldview: {},
+          protagonist: { name: '林舟' },
+          characters: [],
+          ending: { climax_vision: '圆满收尾' },
+          stages: [
+            { stage_index: 1, title: '第一卷：开篇', expected_chapters: 9, anchors: { stage_goal: 'g1' } },
+            { stage_index: 2, title: '第二卷：升温', expected_chapters: 12, anchors: { stage_goal: 'g2' } },
+            { stage_index: 3, title: '第三卷：转折', expected_chapters: '14', anchors: { stage_goal: 'g3' } },
+            { stage_index: 4, title: '第四卷：留白', expected_chapters: null, anchors: { stage_goal: 'g4' } },
+          ],
+        },
+      };
+      localStorage.setItem('novel_og_studio_draft_v2', JSON.stringify(draft));
+    }""")
+    page.reload()
+    page.wait_for_selector("#view-original.active")
+
+    expect(page.locator(".og-vol[data-stage='1'] .og-vol-meta")).to_contain_text("预估 9 章")
+    expect(page.locator(".og-vol[data-stage='2'] .og-vol-meta")).to_contain_text("预估 12 章")
+    expect(page.locator(".og-vol[data-stage='3'] .og-vol-meta")).to_contain_text("预估 14 章")
+    expect(page.locator(".og-vol[data-stage='4'] .og-vol-meta")).to_contain_text("暂无预估")
+
+    # 触发真实 PUT /api/novel/original/spec
+    page.evaluate("goToStep(4, 1); openBeatDrawer(1, false);")
+    page.wait_for_function("() => document.querySelectorAll('#beat_drawer').length === 1")
+    page.wait_for_timeout(400)
+    assert len(captured_puts) >= 1, "应触发 PUT /api/novel/original/spec"
+    stages = captured_puts[-1]["spec"]["stages"]
+    assert [s["expected_chapters"] for s in stages] == [9, 12, 14, None]
+
+    # 新建空白草稿不得伪造 6/8
+    page.evaluate("document.getElementById('og_drafts_new_btn').click()")
+    blank_draft = page.evaluate("JSON.parse(localStorage.getItem('novel_og_studio_draft_v2'))")
+    assert [s["expected_chapters"] for s in blank_draft["spec"]["stages"]] == [None, None]
+    expect(page.locator(".og-vol[data-stage='1'] .og-vol-meta")).to_contain_text("暂无预估")
+    expect(page.locator(".og-vol[data-stage='2'] .og-vol-meta")).to_contain_text("暂无预估")
+
+
+def test_stage_target_chapters_ui_lifecycle(page, live_server):
+    """C1/C2 (F01-F23): 目标章节数输入、恢复自动、校验、生效提示、重推同步、全案重置与小屏可用性。"""
+    errors = _attach_error_listeners(page)
+    captured_puts = []
+    beat_actions = []
+    beat_mode = {"fail": False, "count": 13}
+
+    def handle_spec(route):
+        if route.request.method == "PUT":
+            captured_puts.append(route.request.post_data_json)
+            route.fulfill(status=200, content_type="application/json", body=json.dumps({"code": 200, "data": {}}))
+            return
+        route.continue_()
+
+    def handle_beats(route):
+        data = route.request.post_data_json or {}
+        beat_actions.append((data.get("action"), data.get("stage_index")))
+        if beat_mode["fail"]:
+            route.fulfill(status=500, content_type="application/json", body=json.dumps({"code": 500, "error": "模拟超时"}))
+            return
+        beats = [
+            {"chapter_offset": i, "title": f"节拍{i}", "beat_type": "setup", "summary": f"s{i}"}
+            for i in range(1, beat_mode["count"] + 1)
+        ]
+        route.fulfill(status=200, content_type="application/json", body=json.dumps({
+            "code": 200, "data": {"stage_index": data.get("stage_index", 1), "beats": beats}
+        }))
+
+    deduce_mode = {"fail": False}
+
+    def handle_deduce(route):
+        if deduce_mode["fail"]:
+            route.fulfill(status=500, content_type="application/json", body=json.dumps({"code": 500, "error": "推演失败"}))
+            return
+        route.fulfill(status=200, content_type="application/json", body=json.dumps({
+            "code": 200,
+            "data": {
+                "schema_version": "2.0.0",
+                "locked_fields": [],
+                "meta": {"title": "全案新书", "genre": "都市言情"},
+                "ideation": {"logline": "新梗概"},
+                "worldview": {},
+                "protagonist": {"name": "新主角"},
+                "characters": [],
+                "ending": {"climax_vision": "结局"},
+                "stages": [
+                    {"stage_index": 1, "title": "第一卷：新", "expected_chapters": 9, "target_chapters": None, "anchors": {"stage_goal": "ng1"}},
+                    {"stage_index": 2, "title": "第二卷：新", "expected_chapters": 14, "target_chapters": None, "anchors": {"stage_goal": "ng2"}},
+                ],
+            },
+        }))
+
+    page.route("**/api/novel/original/spec", handle_spec)
+    page.route("**/api/novel/original/stage/beats", handle_beats)
+    page.route("**/api/novel/original/deduce", handle_deduce)
+
+    page.goto(live_server)
+    page.wait_for_selector("#view-original.active")
+    page.evaluate("goToStep(3)")
+
+    # F01: 默认每卷一个输入框，空值（自动），恢复自动按钮隐藏
+    expect(page.locator(".og-vol[data-stage='1'] .og-chapter-target-inp")).to_have_count(1)
+    expect(page.locator(".og-vol[data-stage='2'] .og-chapter-target-inp")).to_have_count(1)
+    expect(page.locator(".og-vol[data-stage='1'] .og-chapter-target-inp")).to_have_value("")
+    expect(page.locator(".og-vol[data-stage='1'] .og-chapter-target-reset")).to_be_hidden()
+
+    # F04-F05: 两卷分别设 10、15，互不影响，保留预估，恢复第 1 卷自动
+    v1_inp = page.locator(".og-vol[data-stage='1'] .og-chapter-target-inp")
+    v2_inp = page.locator(".og-vol[data-stage='2'] .og-chapter-target-inp")
+    v1_inp.fill("10")
+    v2_inp.fill("15")
+    expect(page.locator(".og-vol[data-stage='1'] .og-chapter-target-reset")).to_be_visible()
+    expect(page.locator(".og-vol[data-stage='2'] .og-chapter-target-hint")).to_contain_text("AI 将优先参考此数量规划章节")
+    page.locator(".og-vol[data-stage='1'] .og-chapter-target-reset").click()
+    expect(v1_inp).to_have_value("")
+    expect(v2_inp).to_have_value("15")
+    expect(page.locator(".og-vol[data-stage='2'] .og-vol-meta")).to_contain_text("预估 12 章")
+
+    # F06-F07: 新增第三卷 + 重复回填不重复挂载
+    page.locator("#btn_add_og_vol").click()
+    expect(page.locator(".og-vol[data-stage='3'] .og-chapter-target-inp")).to_have_count(1)
+    expect(page.locator(".og-vol[data-stage='3'] .og-chapter-target-inp")).to_have_value("")
+
+    # F08: 刷新后恢复第 2 卷目标 15
+    page.reload()
+    page.wait_for_selector("#view-original.active")
+    page.evaluate("goToStep(3)")
+    expect(page.locator(".og-vol[data-stage='1'] .og-chapter-target-inp")).to_have_value("")
+    expect(page.locator(".og-vol[data-stage='2'] .og-chapter-target-inp")).to_have_value("15")
+
+    # F18/F22: 改标题、编辑锚点保留目标
+    page.evaluate("goToStep(1)")
+    page.fill("#val_title", "保留目标测试书")
+    page.evaluate("goToStep(3)")
+    expect(page.locator(".og-vol[data-stage='2'] .og-chapter-target-inp")).to_have_value("15")
+    page.locator(".og-vol[data-stage='2'] [data-act='edit-vol']").click()
+    page.locator(".og-vol[data-stage='2'] [data-act='edit-vol']").click()
+    expect(page.locator(".og-vol[data-stage='2'] .og-chapter-target-inp")).to_have_value("15")
+
+    # F10-F13: 注入 8 章既有节拍后修改目标 -> 不自动重推、提示下次生效；重推返回 13 章后清除待生效提示
+    page.evaluate("""() => {
+      const d = JSON.parse(localStorage.getItem('novel_og_studio_draft_v2'));
+      d.beatsByStage = { '2': Array.from({ length: 8 }, (_, i) => ({ chapter_offset: i + 1, title: '旧' + (i + 1), summary: 's' })) };
+      localStorage.setItem('novel_og_studio_draft_v2', JSON.stringify(d));
+    }""")
+    page.reload()
+    page.wait_for_selector("#view-original.active")
+    page.evaluate("goToStep(3)")
+    v2_inp = page.locator(".og-vol[data-stage='2'] .og-chapter-target-inp")
+    v2_inp.fill("18")
+    expect(page.locator(".og-vol[data-stage='2'] .og-chapter-target-hint")).to_contain_text("当前节拍共 8 章，新目标将在下次重新推演时生效")
+    page.evaluate("goToStep(4, 2)")
+    expect(page.locator("#st4_beats_count")).to_have_text("共 8 章")
+    assert beat_actions == []
+
+    # 主动重推失败时保留旧 8 章与待生效提示
+    beat_mode["fail"] = True
+    page.locator("#btn_regen_beats").click()
+    page.wait_for_timeout(300)
+    expect(page.locator("#st4_beats_count")).to_have_text("共 8 章")
+    expect(page.locator(".og-vol[data-stage='2'] .og-chapter-target-hint")).to_contain_text("新目标将在下次重新推演时生效")
+
+    # 主动重推成功返回 13 章，同步 PUT 包含 target_chapters: 18，提示清除
+    beat_mode["fail"] = False
+    beat_mode["count"] = 13
+    page.locator("#btn_regen_beats").click()
+    expect(page.locator("#st4_beats_count")).to_have_text("共 13 章")
+    assert captured_puts[-1]["spec"]["stages"][1]["target_chapters"] == 18
+    expect(page.locator(".og-vol[data-stage='2'] .og-chapter-target-hint")).not_to_contain_text("新目标将在下次重新推演时生效")
+    page.evaluate("goToStep(3)")
+    expect(v2_inp).to_have_value("18")
+
+    # 恢复自动 -> 出现待生效提示
+    page.locator(".og-vol[data-stage='2'] .og-chapter-target-reset").click()
+    expect(page.locator(".og-vol[data-stage='2'] .og-chapter-target-hint")).to_contain_text("已恢复自动模式，将在下次重新推演时生效")
+
+    # F14: 非法值 31 与小数 12.5 显示错误并保留上一有效值，阻止同步
+    v1_inp = page.locator(".og-vol[data-stage='1'] .og-chapter-target-inp")
+    v1_inp.fill("10")
+    v1_inp.fill("31")
+    expect(page.locator(".og-vol[data-stage='1'] .og-chapter-target-hint")).to_contain_text("请输入 1～30 的整数")
+    draft_after_bad = page.evaluate("JSON.parse(localStorage.getItem('novel_og_studio_draft_v2'))")
+    assert draft_after_bad["spec"]["stages"][0]["target_chapters"] == 10
+    v1_inp.fill("12.5")
+    expect(page.locator(".og-vol[data-stage='1'] .og-chapter-target-hint")).to_contain_text("请输入 1～30 的整数")
+    puts_before_block = len(captured_puts)
+    page.evaluate("goToStep(4, 1)")
+    page.locator("#btn_regen_beats").click()
+    page.wait_for_timeout(200)
+    assert len(captured_puts) == puts_before_block
+
+    # 恢复合法值 10 用于全案失败/成功验证
+    page.evaluate("goToStep(3)")
+    v1_inp.fill("10")
+    expect(page.locator(".og-vol[data-stage='1'] .og-chapter-target-hint")).not_to_contain_text("请输入 1～30")
+
+    # F19: 全案失败保留旧目标
+    deduce_mode["fail"] = True
+    page.evaluate("openChainedModal()")
+    page.wait_for_timeout(300)
+    page.evaluate("closeChainedModal()")
+    expect(v1_inp).to_have_value("10")
+
+    # F17/F20: 全案成功恢复自动，保留新预估
+    deduce_mode["fail"] = False
+    page.evaluate("openChainedModal()")
+    page.wait_for_timeout(900)
+    expect(page.locator(".og-vol[data-stage='1'] .og-chapter-target-inp")).to_have_value("")
+    expect(page.locator(".og-vol[data-stage='2'] .og-chapter-target-inp")).to_have_value("")
+    expect(page.locator(".og-vol[data-stage='1'] .og-vol-meta")).to_contain_text("预估 9 章")
+    expect(page.locator(".og-vol[data-stage='2'] .og-vol-meta")).to_contain_text("预估 14 章")
+
+    # F23: 小屏视口可用性
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("goToStep(3)")
+    v1_inp.fill("7")
+    expect(v1_inp).to_be_visible()
+    expect(page.locator(".og-vol[data-stage='1'] .og-chapter-target-reset")).to_be_visible()
+
+    # 校验 badInput 与主动清空区分（仅预期两个主动模拟的 500 控制台记录）
+    v1_inp.fill("")
+    v1_inp.focus()
+    page.keyboard.type("e")
+    expect(page.locator(".og-vol[data-stage='1'] .og-chapter-target-hint")).to_contain_text("请输入 1～30 的整数")
+    page.locator(".og-vol[data-stage='1'] .og-chapter-target-reset").click()
+    expect(page.locator(".og-vol[data-stage='1'] .og-chapter-target-hint")).to_contain_text("留空由 AI 根据剧情自主规划")
+
+    unexpected_errors = [e for e in errors if "status of 500 (Internal Server Error)" not in e]
+    assert unexpected_errors == [], f"Unexpected console/page errors: {unexpected_errors}"
+    assert len(errors) == 2, f"Expected exactly 2 simulated 500 errors, got: {errors}"
+
+

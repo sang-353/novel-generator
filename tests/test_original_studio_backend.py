@@ -600,3 +600,291 @@ def test_runtime_corruption_is_not_reset(client, raw):
     assert path.read_bytes() == raw
     assert client.post("/api/novel/original/stage/start", json={"novel_id":name}).status_code == 409
     assert path.read_bytes() == raw
+
+
+def test_expected_chapters_optional_and_auto_beats_dynamic(client):
+    """A2: 缺失 expected_chapters 不得回退 8；自动模式提示词不发固定章数命令且无 4~16 夹值。"""
+    spec = _sample_valid_spec()
+    spec["stages"][0]["expected_chapters"] = None
+    spec["stages"].append({
+        "stage_index": 2,
+        "title": "第 2 卷：字符串预估",
+        "expected_chapters": "12",
+        "anchors": {"stage_goal": "g2"},
+    })
+    validated = validate_spec(spec)
+    assert validated["stages"][0]["expected_chapters"] is None
+    assert validated["stages"][1]["expected_chapters"] == 12
+
+    name = "DynamicAutoBeats"
+    save_novel_spec(name, validated)
+
+    captured_prompts = []
+
+    def fake_chat_3(messages, **kwargs):
+        captured_prompts.append(messages[1]["content"])
+        return json.dumps({
+            "beats": [
+                {"chapter_offset": 1, "title": "开篇", "summary": "s1"},
+                {"chapter_offset": 2, "title": "高潮", "summary": "s2"},
+                {"chapter_offset": 3, "title": "余波", "summary": "s3"},
+            ]
+        }), "stop"
+
+    with patch("original_studio.engine.chat", side_effect=fake_chat_3):
+        beats_short = generate_stage_beats(name, 1)
+
+    assert len(beats_short) == 3
+    p1 = captured_prompts[-1]
+    assert "本卷未指定目标章节数" in p1
+    assert "系统预估本卷约为" not in p1
+    assert "请为本卷拟定" not in p1
+    assert "预计章数：" not in p1
+    assert "16" not in p1
+    # 缺省类型按实际条数(3)计算默认高潮位置（第 2 章），不依赖预估 8
+    assert beats_short[1]["beat_type"] == "climax"
+
+    # 有预估 12，返回 20 条（无 4~16 夹值）
+    def fake_chat_20(messages, **kwargs):
+        captured_prompts.append(messages[1]["content"])
+        return json.dumps({
+            "beats": [
+                {"chapter_offset": i, "title": f"第{i}章", "summary": f"s{i}"}
+                for i in range(1, 21)
+            ]
+        }), "stop"
+
+    with patch("original_studio.engine.chat", side_effect=fake_chat_20):
+        beats_long = generate_stage_beats(name, 2)
+
+    assert len(beats_long) == 20
+    p2 = captured_prompts[-1]
+    assert "本卷未指定目标章节数" in p2
+    assert "系统预估本卷约为 12 章，仅供参考" in p2
+    assert "请为本卷拟定" not in p2
+
+    # 只有 1 章边界
+    def fake_chat_1(messages, **kwargs):
+        return json.dumps({
+            "beats": [{"chapter_offset": 1, "title": "独章", "summary": "s1"}]
+        }), "stop"
+
+    with patch("original_studio.engine.chat", side_effect=fake_chat_1):
+        beats_one = generate_stage_beats(name, 1)
+    assert len(beats_one) == 1
+    assert beats_one[0]["beat_type"] == "climax"
+
+
+@pytest.mark.parametrize("bad_target", [0, 31, -5, 1.5, 10.0, True, False, "15", "abc", " ", [], {}])
+def test_target_chapters_rejects_invalid_values(client, bad_target):
+    """B05: 非法 target_chapters 必须返回 400 并定位卷号，且不覆盖已有合法设定。"""
+    name = "TargetValidation"
+    valid_spec = _sample_valid_spec()
+    valid_spec["stages"][0]["target_chapters"] = 12
+    assert client.put("/api/novel/original/spec", json={"novel_id": name, "spec": valid_spec}).status_code == 200
+
+    bad_spec = _sample_valid_spec()
+    bad_spec["stages"][0]["target_chapters"] = bad_target
+    res = client.put("/api/novel/original/spec", json={"novel_id": name, "spec": bad_spec})
+    assert res.status_code == 400
+    assert "第 1 卷" in res.get_json()["error"]
+    assert load_novel_spec(name)["stages"][0]["target_chapters"] == 12
+
+
+def test_target_chapters_valid_bounds_prompts_budgets_and_legacy(client):
+    """B01-B04, B07-B08, B11, B14-B16: target_chapters 存取、提示词、输出预算、历史兼容与只读 GET。"""
+    from original_studio.models import get_spec_path
+    from original_studio.engine import StageRunner
+
+    # B01-B02: 缺字段、None、空字符串 -> 自动模式
+    spec = _sample_valid_spec()
+    spec["stages"][0].pop("target_chapters", None)
+    spec["stages"].append({"stage_index": 2, "title": "V2", "expected_chapters": 12, "target_chapters": None, "anchors": {}})
+    spec["stages"].append({"stage_index": 3, "title": "V3", "expected_chapters": None, "target_chapters": "", "anchors": {}})
+    spec["stages"].append({"stage_index": 4, "title": "V4", "expected_chapters": 12, "target_chapters": 15, "anchors": {}})
+    spec["stages"].append({"stage_index": 5, "title": "V5", "expected_chapters": 8, "target_chapters": 1, "anchors": {}})
+    spec["stages"].append({"stage_index": 6, "title": "V6", "expected_chapters": 8, "target_chapters": 30, "anchors": {}})
+
+    name = "TargetMatrix"
+    assert client.put("/api/novel/original/spec", json={"novel_id": name, "spec": spec}).status_code == 200
+    loaded = load_novel_spec(name)
+    assert [s["target_chapters"] for s in loaded["stages"]] == [None, None, None, 15, 1, 30]
+    assert loaded["stages"][1]["expected_chapters"] == 12
+
+    # B15: 历史 spec 无新字段，GET 不写盘
+    legacy_name = "LegacyNoTarget"
+    legacy_path = get_spec_path(legacy_name)
+    legacy_raw = json.dumps(_sample_valid_spec(), ensure_ascii=False).encode("utf-8")
+    legacy_path.write_bytes(legacy_raw)
+    mtime_before = legacy_path.stat().st_mtime_ns
+    r_get = client.get(f"/api/novel/original/spec?novel_id={legacy_name}")
+    assert r_get.status_code == 200
+    assert legacy_path.read_bytes() == legacy_raw
+    assert legacy_path.stat().st_mtime_ns == mtime_before
+
+    # B07, B08, B14: 目标 15（预估 12），模拟返回 13 条，验证不冲突、不补齐、不重试、预算 5500
+    calls = []
+
+    def fake_chat_13(messages, **kwargs):
+        calls.append((messages[1]["content"], kwargs.get("max_tokens")))
+        return json.dumps({
+            "beats": [
+                {"chapter_offset": i, "title": f"章{i}", "beat_type": "setup" if i == 1 else "", "summary": f"s{i}"}
+                for i in range(1, 14)
+            ]
+        }), "stop"
+
+    with patch("original_studio.engine.chat", side_effect=fake_chat_13):
+        beats = generate_stage_beats(name, 4)
+
+    assert len(calls) == 1
+    assert len(beats) == 13
+    assert beats[0]["beat_type"] == "setup"
+    assert beats[11]["beat_type"] == "climax"
+    assert load_novel_spec(name)["stages"][3]["target_chapters"] == 15
+    prompt, max_tokens = calls[0]
+    assert "用户希望本卷共约 15 章" in prompt
+    assert "系统预估本卷约为 12 章" not in prompt
+    assert max_tokens == 5500
+
+    # B03/B04 & B16: 目标 30 -> 预算 10000；目标与预估均空 -> 预算 5800；目标 1 -> 预算 3500
+    calls.clear()
+    for st_idx, expected_tokens in ((6, 10000), (3, 5800), (5, 3500)):
+        with patch("original_studio.engine.chat", side_effect=fake_chat_13):
+            generate_stage_beats(name, st_idx)
+        assert calls[-1][1] == expected_tokens
+
+    # B16: StageRunner 首次无节拍时也走 generate_stage_beats 与同一预算
+    runner_name = "RunnerBudget"
+    r_spec = _sample_valid_spec()
+    r_spec["stages"][0]["target_chapters"] = 15
+    save_novel_spec(runner_name, r_spec)
+    save_novel_runtime(runner_name, default_runtime())
+    runner_calls = []
+
+    def fake_runner_chat(messages, **kwargs):
+        runner_calls.append((messages[1]["content"], kwargs.get("max_tokens")))
+        if len(runner_calls) == 1:
+            return json.dumps({"beats": [{"chapter_offset": 1, "title": "起", "summary": "s1"}]}), "stop"
+        return json.dumps({"summary_delta": "ok"}), "stop"
+
+    with patch("original_studio.engine.chat", side_effect=fake_runner_chat), \
+         patch("original_studio.engine.generate_text", return_value="正文内容。"):
+        StageRunner(runner_name, 1)._run()
+
+    assert "用户希望本卷共约 15 章" in runner_calls[0][0]
+    assert runner_calls[0][1] == 5500
+
+
+def test_target_chapters_completed_protection_and_error_guards(client):
+    """B12-B13: 已完成节拍保护与整卷目标传递；空/非法/截断 JSON 不覆盖旧节拍。"""
+    name = "ProtectBeats"
+    spec = _sample_valid_spec()
+    spec["stages"][0]["target_chapters"] = 15
+    save_novel_spec(name, spec)
+    old_beats = [
+        {"chapter_offset": 1, "global_chapter_idx": 1, "title": "已写1", "summary": "事实1", "is_generated": True, "chapter_id": "c1"},
+        {"chapter_offset": 2, "global_chapter_idx": 2, "title": "已写2", "summary": "事实2", "is_generated": True, "chapter_id": "c2"},
+        {"chapter_offset": 3, "global_chapter_idx": 3, "title": "已写3", "summary": "事实3", "is_generated": True, "chapter_id": "c3"},
+        {"chapter_offset": 4, "global_chapter_idx": 4, "title": "待写4", "summary": "计划4", "is_generated": False},
+    ]
+    save_novel_runtime(name, {"current_stage_index": 1, "current_stage_beats": old_beats})
+
+    captured = []
+
+    def fake_regen(messages, **kwargs):
+        captured.append(messages[1]["content"])
+        return json.dumps({
+            "beats": [
+                {"chapter_offset": i, "title": f"新{i}", "summary": f"ns{i}"}
+                for i in range(1, 6)
+            ]
+        }), "stop"
+
+    with patch("original_studio.engine.chat", side_effect=fake_regen):
+        saved = generate_stage_beats(name, 1)
+
+    assert "用户希望本卷共约 15 章" in captured[0]
+    assert "共约 12 章" not in captured[0]
+    assert "已写1" in captured[0] and "事实3" in captured[0]
+    assert [b["title"] for b in saved[:3]] == ["已写1", "已写2", "已写3"]
+    assert [b["is_generated"] for b in saved[:3]] == [True, True, True]
+    assert saved[3]["title"] == "新4"
+
+    # 目标低于已完成数(2 < 3)也允许保存与重推，已完成节拍全部保留
+    spec["stages"][0]["target_chapters"] = 2
+    save_novel_spec(name, spec)
+    with patch("original_studio.engine.chat", return_value=(json.dumps({
+        "beats": [{"chapter_offset": 1, "title": "改1", "summary": "s1"}]
+    }), "stop")):
+        saved2 = generate_stage_beats(name, 1)
+    assert len(saved2) == 3
+    assert [b["title"] for b in saved2] == ["已写1", "已写2", "已写3"]
+
+    # B13: 空列表、非法 JSON、截断 JSON、length 截断、超时均保留原节拍
+    before_err = load_novel_runtime(name)["current_stage_beats"]
+    for resp in (
+        (json.dumps({"beats": []}), "stop"),
+        ("not json", "stop"),
+        ('{"beats": [{"chapter_offset": 1, "title": "半截"', "stop"),
+        (json.dumps({"beats": [{"chapter_offset": 1, "title": "被截断"}]}), "length"),
+    ):
+        with patch("original_studio.engine.chat", return_value=resp):
+            with pytest.raises(ValueError):
+                generate_stage_beats(name, 1)
+        assert load_novel_runtime(name)["current_stage_beats"] == before_err
+
+    with patch("original_studio.engine.chat", side_effect=RuntimeError("timeout")):
+        with pytest.raises(RuntimeError):
+            generate_stage_beats(name, 1)
+    assert load_novel_runtime(name)["current_stage_beats"] == before_err
+
+
+def test_deduce_strips_model_target_and_does_not_inherit_old_target(client):
+    """B2: 全案推演去掉模型自填 target_chapters，且即使锁定 stages 也不继承旧目标、不原地改旧 spec。"""
+    from original_studio.engine import deduce_creative_pipeline
+
+    existing = _sample_valid_spec()
+    existing["stages"][0]["target_chapters"] = 18
+    existing_snapshot = json.loads(json.dumps(existing))
+
+    chat_responses = [
+        (json.dumps({"logline": "梗概", "hook": "钩子", "theme": "主题"}), "stop"),
+        (json.dumps({"worldview": {"background": "背景"}, "protagonist": {"name": "主角A"}}), "stop"),
+        (json.dumps({"climax_vision": "终局"}), "stop"),
+        (json.dumps({"stages": [
+            {"stage_index": 1, "title": "第一卷", "expected_chapters": 11, "target_chapters": 999, "anchors": {}},
+            {"stage_index": 2, "title": "第二卷", "expected_chapters": 14, "target_chapters": "bad", "anchors": {}},
+        ]}), "stop"),
+    ]
+    with patch("original_studio.engine.chat", side_effect=chat_responses):
+        res = deduce_creative_pipeline(
+            title="新书",
+            genre="都市言情",
+            existing_spec=existing,
+            locked_fields=["stages"],
+        )
+    assert [s["target_chapters"] for s in res["stages"]] == [None]
+    assert existing == existing_snapshot
+
+    chat_responses2 = [
+        (json.dumps({"logline": "梗概", "hook": "钩子", "theme": "主题"}), "stop"),
+        (json.dumps({"worldview": {"background": "背景"}, "protagonist": {"name": "主角A"}}), "stop"),
+        (json.dumps({"climax_vision": "终局"}), "stop"),
+        (json.dumps({"stages": [
+            {"stage_index": 1, "title": "第一卷", "expected_chapters": 11, "target_chapters": 999, "anchors": {}},
+            {"stage_index": 2, "title": "第二卷", "expected_chapters": 14, "target_chapters": "bad", "anchors": {}},
+        ]}), "stop"),
+    ]
+    with patch("original_studio.engine.chat", side_effect=chat_responses2):
+        res2 = deduce_creative_pipeline(
+            title="新书",
+            genre="都市言情",
+            existing_spec=existing,
+            locked_fields=[],
+        )
+    assert [s["expected_chapters"] for s in res2["stages"]] == [11, 14]
+    assert [s["target_chapters"] for s in res2["stages"]] == [None, None]
+    assert existing == existing_snapshot
+
+

@@ -38,6 +38,8 @@ from app import (
 
 from original_studio.models import (
     SCHEMA_VERSION,
+    _parse_expected_chapters,
+    _parse_target_chapters,
     apply_locked_fields,
     get_field_by_path,
     get_markdown_path,
@@ -222,6 +224,7 @@ def deduce_creative_pipeline(
         '    }\n'
         '  ]\n'
         "}\n"
+        "请根据各卷剧情体量与冲突复杂度分别估算 expected_chapters，示例中的数字仅作格式示意，不要所有卷统一填相同章数。\n"
         "不要输出任何其他说明文字。"
     )
     raw_stages, _ = chat(
@@ -233,9 +236,13 @@ def deduce_creative_pipeline(
     stages_obj = extract_json(raw_stages) or {}
     stages_list = stages_obj.get("stages") if isinstance(stages_obj, dict) and isinstance(stages_obj.get("stages"), list) else []
 
+    clean_stages = []
     for index, stage in enumerate(stages_list, 1):
         if isinstance(stage, dict):
-            stage["title"] = _model_heading(stage.get("title"), f"第 {index} 卷")
+            stage_copy = {k: v for k, v in stage.items() if k != "target_chapters"}
+            stage_copy["title"] = _model_heading(stage_copy.get("title"), f"第 {index} 卷")
+            clean_stages.append(stage_copy)
+    stages_list = clean_stages
 
     # 组装完整 Spec
     raw_spec = {
@@ -270,8 +277,13 @@ def deduce_creative_pipeline(
         "stages": stages_list,
     }
 
-    # 执行锁定字段回填
+    # 执行锁定字段回填；新生成大纲不继承旧目标，且不原地修改传入的 existing_spec
     final_spec = apply_locked_fields(existing_spec, raw_spec, locked_fields)
+    if isinstance(final_spec.get("stages"), list):
+        final_spec["stages"] = [
+            {**st, "target_chapters": None} if isinstance(st, dict) else st
+            for st in final_spec["stages"]
+        ]
     return validate_spec(final_spec)
 
 
@@ -353,13 +365,37 @@ def _stage_history(novel_id):
     return "\n".join(events[-24:])[-2800:] + "\n最新正文：" + tail
 
 
+def _parse_beats_payload(raw_beats: str) -> Dict[str, Any]:
+    """严格解析节拍表 JSON，避免截断输出被当作有效部分结果覆盖旧节拍。"""
+    text = (raw_beats or "").strip()
+    if not text:
+        raise ValueError("模型未返回节拍内容，已保留原有节拍，请重试")
+    text = re.sub(r"^```(?:json)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+    try:
+        obj = json.loads(text)
+    except Exception:
+        first_brace = text.find("{")
+        last_brace = text.rfind("}")
+        if first_brace != -1 and last_brace > first_brace:
+            try:
+                obj = json.loads(text[first_brace : last_brace + 1])
+            except Exception as exc:
+                raise ValueError("模型返回的节拍表 JSON 无法解析，已保留原有节拍，请重试") from exc
+        else:
+            raise ValueError("模型返回的节拍表 JSON 不完整或无效，已保留原有节拍，请重试")
+    if not isinstance(obj, dict):
+        raise ValueError("模型返回的节拍表格式无效，已保留原有节拍，请重试")
+    return obj
+
+
 def generate_stage_beats(
     novel_id: str,
     stage_index: int,
     provider_id: Optional[str] = None,
     *, owner=None,
 ) -> List[Dict[str, Any]]:
-    """依据阶段四大锚点及故事状态记忆，推导出本卷 6~12 章的章节节拍表 (Beat List)。"""
+    """依据阶段四大锚点及故事状态记忆，动态推导出本卷的章节节拍表 (Beat List)。"""
     spec = load_novel_spec(novel_id)
     if not spec:
         raise ValueError(f"未找到小说设定集: {novel_id}")
@@ -371,23 +407,52 @@ def generate_stage_beats(
         raise ValueError(f"在设定集中未找到第 {stage_index} 阶段")
 
     anchors = target_stage.get("anchors") or {}
-    expected_ch_count = int(target_stage.get("expected_chapters") or 8)
-    expected_ch_count = max(4, min(16, expected_ch_count))
+    expected_chapters = _parse_expected_chapters(target_stage.get("expected_chapters"))
+    target_chapters = _parse_target_chapters(target_stage.get("target_chapters"), stage_index)
 
     rolling_summary = _stage_history(novel_id)
+
+    stage_beats = runtime.get("beats_by_stage", {}).get(str(stage_index), [])
+    completed_lines = []
+    for idx, b in enumerate(stage_beats, 1):
+        if isinstance(b, dict) and b.get("is_generated"):
+            b_title = str(b.get("title") or f"第 {idx} 章").strip()
+            b_summary = str(b.get("summary") or "").strip()
+            completed_lines.append(f"- 第 {idx} 章《{b_title}》" + (f"：{b_summary}" if b_summary else ""))
+    completed_block = (
+        "\n【本卷已完成章节（须保留其位置和既定事实）】：\n" + "\n".join(completed_lines) + "\n"
+        if completed_lines else ""
+    )
+
+    if target_chapters is not None:
+        quantity_instruction = (
+            f"用户希望本卷共约 {target_chapters} 章，目标包含已经完成的章节。请优先围绕这一总数安排开端、发展、冲突升级、高潮和余波。"
+            "保留已完成章节的位置和既定事实，输出整卷节拍表。根据剧情需要允许合理调整，避免凑数、重复、无意义拆章或压缩必要发展。\n"
+        )
+    else:
+        expected_line = f"系统预估本卷约为 {expected_chapters} 章，仅供参考。\n" if expected_chapters is not None else ""
+        quantity_instruction = (
+            "本卷未指定目标章节数。请根据阶段目标、主要阻力、人物关系、冲突升级、高潮铺垫、余波和下一卷衔接，自主决定本卷完整章节数量。\n"
+            f"{expected_line}"
+            "情节紧凑时可减少章节，情节复杂时可增加章节。每章应承担明确的叙事作用，避免重复情节或压缩必要铺垫。输出完整的章节节拍表。\n"
+        )
+
+    budget_chapters = target_chapters or expected_chapters or 16
+    max_tokens = min(10000, max(3500, budget_chapters * 300 + 1000))
 
     sys_prompt = "你是一位专业编剧大师，精通章节节拍表（Beat Sheet）规划与节奏控制。"
     user_prompt = (
         f"作品：《{spec.get('meta', {}).get('title')}》 题材：{spec.get('meta', {}).get('genre')}\n"
         f"一句话梗概：{spec.get('ideation', {}).get('logline')}\n"
-        f"前情摘要：\n{rolling_summary}\n\n"
+        f"前情摘要：\n{rolling_summary}\n"
+        f"{completed_block}\n"
         f"【本卷阶段信息】：\n"
-        f"第 {stage_index} 卷：《{target_stage.get('title')}》 预计章数：{expected_ch_count} 章\n"
+        f"第 {stage_index} 卷：《{target_stage.get('title')}》\n"
         f"- 本卷核心诉求：{anchors.get('stage_goal')}\n"
         f"- 本卷核心阻力：{anchors.get('main_obstacle')}\n"
         f"- 阶段高潮/引爆点：{anchors.get('climax_hook')}\n"
         f"- 破局跳板/转折钩子：{anchors.get('transition_springboard')}\n\n"
-        f"请为本卷拟定 {expected_ch_count} 章的【章节节拍表 (Beat List)】，允许关系、日常与余波章节。"
+        f"{quantity_instruction}"
         "这些是可调整建议，后续以实际人物选择为准。输出 JSON：\n"
         "{\n"
         '  "beats": [\n'
@@ -404,14 +469,16 @@ def generate_stage_beats(
         "不要输出任何额外解释文字。"
     )
 
-    raw_beats, _ = chat(
+    raw_beats, finish_reason = chat(
         [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
-        max_tokens=3500,
+        max_tokens=max_tokens,
         json_mode=True,
         provider_id=provider_id,
     )
-    beats_obj = extract_json(raw_beats) or {}
-    raw_list = beats_obj.get("beats") if isinstance(beats_obj, dict) and isinstance(beats_obj.get("beats"), list) else []
+    if finish_reason == "length":
+        raise ValueError("节拍表输出被截断，已保留原有节拍，请重试")
+    beats_obj = _parse_beats_payload(raw_beats)
+    raw_list = beats_obj.get("beats") if isinstance(beats_obj.get("beats"), list) else []
 
     # 计算全局章节偏移量
     md_path = get_markdown_path(novel_id)
@@ -420,20 +487,23 @@ def generate_stage_beats(
         _, chs, _ = parse_novel(md_path)
         existing_chapters_count = len(chs)
 
+    valid_items = [b for b in raw_list if isinstance(b, dict)]
+    actual_count = len(valid_items)
+    default_climax_offset = 1 if actual_count == 1 else max(1, actual_count - 1)
+
     clean_beats = []
-    for idx, b in enumerate(raw_list):
-        if isinstance(b, dict):
-            c_offset = idx + 1
-            clean_beats.append({
-                "chapter_offset": c_offset,
-                "global_chapter_idx": existing_chapters_count + c_offset,
-                "title": _model_heading(b.get("title"), f"第 {c_offset} 章"),
-                "beat_type": str(b.get("beat_type") or ("climax" if c_offset == expected_ch_count - 1 else "escalation")),
-                "summary": str(b.get("summary") or "").strip(),
-                "planted_clues": [str(c) for c in (b.get("planted_clues") or [])],
-                "is_generated": False,
-                "invalidated_by": b.get("invalidated_by", []),
-            })
+    for idx, b in enumerate(valid_items):
+        c_offset = idx + 1
+        clean_beats.append({
+            "chapter_offset": c_offset,
+            "global_chapter_idx": existing_chapters_count + c_offset,
+            "title": _model_heading(b.get("title"), f"第 {c_offset} 章"),
+            "beat_type": str(b.get("beat_type") or ("climax" if c_offset == default_climax_offset else "escalation")),
+            "summary": str(b.get("summary") or "").strip(),
+            "planted_clues": [str(c) for c in (b.get("planted_clues") or [])],
+            "is_generated": False,
+            "invalidated_by": b.get("invalidated_by", []),
+        })
 
     if not clean_beats:
         raise ValueError("未生成有效节拍，请重试")

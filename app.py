@@ -54,7 +54,7 @@ CONFIG_FILE = Path(os.environ.get("NOVEL_CONFIG_FILE", DATA_DIR / "config.json")
 NOVELS_DIR.mkdir(parents=True, exist_ok=True)
 
 app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
-app.config["VERSION"] = "1.0.0"
+app.config["VERSION"] = "1.1.0"
 
 # ---------------------------------------------------------------------------
 # 配置（多 provider：每个大模型 API 一个配置项）

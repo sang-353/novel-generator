@@ -45,6 +45,29 @@ def get_markdown_path(novel_id: str) -> Path:
     return NOVELS_DIR / f"{stem}.md"
 
 
+def _parse_expected_chapters(value: Any) -> Optional[int]:
+    """解析分卷预估章数：合法正整数与历史正整数字符串保留，缺失或无效返回 None。"""
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    if type(value) is int:
+        return value if value > 0 else None
+    if isinstance(value, str):
+        s = value.strip()
+        if s.isascii() and s.isdigit():
+            n = int(s)
+            return n if n > 0 else None
+    return None
+
+
+def _parse_target_chapters(value: Any, stage_index: int) -> Optional[int]:
+    """严格校验用户设定的分卷目标章数：空值/None 为自动，仅接受 1～30 的整数。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool) or type(value) is not int or not (1 <= value <= 30):
+        raise ValueError(f"第 {stage_index} 卷目标章节数必须为 1～30 的整数或留空")
+    return value
+
+
 def validate_spec(data: Any) -> Dict[str, Any]:
     """严格校验 novel_spec.json 数据结构。校验不通过抛出 ValueError。"""
     if not isinstance(data, dict):
@@ -151,7 +174,8 @@ def validate_spec(data: Any) -> Dict[str, Any]:
             normalized_stages.append({
                 "stage_index": st_idx,
                 "title": st_title,
-                "expected_chapters": int(st.get("expected_chapters") or 8),
+                "expected_chapters": _parse_expected_chapters(st.get("expected_chapters")),
+                "target_chapters": _parse_target_chapters(st.get("target_chapters"), st_idx),
                 "anchors": {
                     "stage_goal": str(anchors.get("stage_goal") or "").strip(),
                     "main_obstacle": str(anchors.get("main_obstacle") or "").strip(),

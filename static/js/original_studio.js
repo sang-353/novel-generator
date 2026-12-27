@@ -669,6 +669,212 @@
     }
   };
 
+  function normalizeExpectedChapters(value) {
+    if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+    if (typeof value === 'number') {
+      return (Number.isInteger(value) && value > 0) ? value : null;
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!/^\d+$/.test(trimmed)) return null;
+      const n = Number(trimmed);
+      return (Number.isSafeInteger(n) && n > 0) ? n : null;
+    }
+    return null;
+  }
+
+  function normalizeTargetChapters(value) {
+    if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+    if (typeof value === 'number') {
+      return (Number.isInteger(value) && value >= 1 && value <= 30) ? value : null;
+    }
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!/^\d+$/.test(trimmed)) return null;
+      const n = Number(trimmed);
+      return (Number.isInteger(n) && n >= 1 && n <= 30) ? n : null;
+    }
+    return null;
+  }
+
+  function readStageChapterTarget(volEl) {
+    if (!volEl) return { valid: true, value: null, error: null };
+    const inp = volEl.querySelector('.og-chapter-target-inp');
+    const fallback = normalizeTargetChapters(volEl.dataset.targetChapters);
+    if (!inp) return { valid: true, value: fallback, error: null };
+    if (inp.validity && inp.validity.badInput) {
+      return { valid: false, value: fallback, error: '请输入 1～30 的整数，或留空使用自动模式' };
+    }
+    const raw = (inp.value || '').trim();
+    if (raw === '') return { valid: true, value: null, error: null };
+    if (!/^\d+$/.test(raw)) {
+      return { valid: false, value: fallback, error: '请输入 1～30 的整数，或留空使用自动模式' };
+    }
+    const n = Number(raw);
+    if (Number.isInteger(n) && n >= 1 && n <= 30) {
+      return { valid: true, value: n, error: null };
+    }
+    return { valid: false, value: fallback, error: '请输入 1～30 的整数，或留空使用自动模式' };
+  }
+
+  function updateStageChapterHint(volEl) {
+    if (!volEl) return;
+    const ctrl = volEl.querySelector('.og-chapter-target');
+    if (!ctrl) return;
+    const inp = ctrl.querySelector('.og-chapter-target-inp');
+    const resetBtn = ctrl.querySelector('.og-chapter-target-reset');
+    const hintEl = ctrl.querySelector('.og-chapter-target-hint');
+
+    const stIdx = parseInt(volEl.dataset.stage || '1', 10) || 1;
+    const beats = (state.beatsByStage && Array.isArray(state.beatsByStage[stIdx])) ? state.beatsByStage[stIdx] : [];
+    const beatCount = beats.length;
+    const completedCount = beats.filter(b => b && b.is_generated).length;
+    const targetVal = normalizeTargetChapters(volEl.dataset.targetChapters);
+    const hasManual = targetVal !== null;
+    const isInvalid = volEl.dataset.targetInvalid === '1';
+    const isPending = volEl.dataset.targetPending === '1';
+
+    if (resetBtn) {
+      resetBtn.style.display = (hasManual || isInvalid) ? 'inline-flex' : 'none';
+    }
+    if (inp) {
+      inp.classList.toggle('is-invalid', isInvalid);
+      inp.setAttribute('aria-invalid', isInvalid ? 'true' : 'false');
+    }
+    if (!hintEl) return;
+
+    hintEl.classList.toggle('is-error', isInvalid);
+    hintEl.classList.toggle('is-pending', !isInvalid && isPending && beatCount > 0);
+    if (isInvalid) {
+      hintEl.textContent = '请输入 1～30 的整数，或留空使用自动模式';
+    } else if (isPending && beatCount > 0) {
+      let msg = hasManual
+        ? `当前节拍共 ${beatCount} 章，新目标将在下次重新推演时生效。`
+        : `当前节拍共 ${beatCount} 章，已恢复自动模式，将在下次重新推演时生效。`;
+      if (completedCount > 0) {
+        msg += `本卷已完成 ${completedCount} 章，重新推演将保留这些章节。`;
+      }
+      hintEl.textContent = msg;
+    } else if (hasManual) {
+      let msg = 'AI 将优先参考此数量规划章节';
+      if (completedCount > 0 && targetVal < completedCount) {
+        msg += `（本卷已完成 ${completedCount} 章，重新推演将保留这些章节）`;
+      }
+      hintEl.textContent = msg;
+    } else {
+      hintEl.textContent = '留空由 AI 根据剧情自主规划';
+    }
+  }
+
+  function resetStageChapterTarget(volEl) {
+    if (!volEl) return;
+    const inp = volEl.querySelector('.og-chapter-target-inp');
+    const prevRaw = volEl.dataset.targetChapters || '';
+    if (inp) inp.value = '';
+    delete volEl.dataset.targetChapters;
+    delete volEl.dataset.targetInvalid;
+    const stIdx = parseInt(volEl.dataset.stage || '1', 10) || 1;
+    const hasBeats = Array.isArray(state.beatsByStage && state.beatsByStage[stIdx]) && state.beatsByStage[stIdx].length > 0;
+    if (prevRaw !== '' && hasBeats) {
+      volEl.dataset.targetPending = '1';
+    }
+    updateStageChapterHint(volEl);
+    saveOgDraft();
+  }
+
+  function syncStageChapterControl(volEl, stageData) {
+    if (!volEl) return;
+    const expected = stageData ? normalizeExpectedChapters(stageData.expected_chapters) : null;
+    if (expected !== null) {
+      volEl.dataset.expectedChapters = String(expected);
+    } else {
+      delete volEl.dataset.expectedChapters;
+    }
+    const metaEl = volEl.querySelector('.og-vol-meta');
+    if (metaEl) {
+      let estEl = metaEl.querySelector('.og-vol-est');
+      if (!estEl) {
+        estEl = Array.from(metaEl.querySelectorAll('span')).find(s => !s.classList.contains('og-pill'));
+        if (!estEl) {
+          estEl = document.createElement('span');
+          metaEl.appendChild(estEl);
+        }
+        estEl.classList.add('og-vol-est');
+      }
+      estEl.textContent = expected !== null
+        ? `预估 ${expected} 章 · 约 ${Math.round(expected * 2.5) / 10} 万字`
+        : '暂无预估';
+
+      let ctrl = volEl.querySelector('.og-chapter-target');
+      if (!ctrl) {
+        ctrl = document.createElement('div');
+        ctrl.className = 'og-chapter-target';
+
+        const row = document.createElement('div');
+        row.className = 'og-chapter-target-row';
+
+        const label = document.createElement('label');
+        label.className = 'og-chapter-target-label';
+        label.textContent = '目标章节数';
+
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.className = 'og-chapter-target-inp';
+        inp.min = '1';
+        inp.max = '30';
+        inp.step = '1';
+        inp.placeholder = '自动';
+        inp.inputMode = 'numeric';
+
+        const unit = document.createElement('span');
+        unit.className = 'og-chapter-target-unit';
+        unit.textContent = '章';
+
+        const resetBtn = document.createElement('button');
+        resetBtn.type = 'button';
+        resetBtn.className = 'og-btn sm og-chapter-target-reset';
+        resetBtn.dataset.act = 'reset-vol-target';
+        resetBtn.textContent = '恢复自动';
+
+        row.appendChild(label);
+        row.appendChild(inp);
+        row.appendChild(unit);
+        row.appendChild(resetBtn);
+
+        const hint = document.createElement('div');
+        hint.className = 'og-chapter-target-hint';
+        hint.setAttribute('aria-live', 'polite');
+
+        ctrl.appendChild(row);
+        ctrl.appendChild(hint);
+        metaEl.insertAdjacentElement('afterend', ctrl);
+      }
+
+      const stageIdx = parseInt(volEl.dataset.stage || '1', 10) || 1;
+      const inpId = `og_vol_target_${stageIdx}`;
+      const labelEl = ctrl.querySelector('.og-chapter-target-label');
+      const inpEl = ctrl.querySelector('.og-chapter-target-inp');
+      if (labelEl) labelEl.htmlFor = inpId;
+      if (inpEl) {
+        inpEl.id = inpId;
+        inpEl.setAttribute('aria-label', `第 ${stageIdx} 卷目标章节数`);
+      }
+
+      const target = stageData ? normalizeTargetChapters(stageData.target_chapters) : null;
+      if (target !== null) {
+        volEl.dataset.targetChapters = String(target);
+      } else {
+        delete volEl.dataset.targetChapters;
+      }
+      delete volEl.dataset.targetInvalid;
+      delete volEl.dataset.targetPending;
+      if (inpEl) {
+        inpEl.value = target !== null ? String(target) : '';
+      }
+      updateStageChapterHint(volEl);
+    }
+  }
+
   window.addVolumeStage = function(stageData, silent) {
     const route = getEl('og_route_list');
     if (!route) return;
@@ -679,7 +885,6 @@
     const idx = (stageData && stageData.stage_index) ? parseInt(stageData.stage_index, 10) : (maxIdx + 1);
     state.extraVolCounter = Math.max(state.extraVolCounter || 2, idx);
     const vTitle = (stageData && stageData.title) ? stageData.title : `第${idx}卷：待规划新篇章`;
-    const vCh = (stageData && stageData.expected_chapters) ? stageData.expected_chapters : 10;
     const anchors = (stageData && stageData.anchors) ? stageData.anchors : {};
     const vGoal = anchors.stage_goal || '推进主线矛盾升级，开启全新剧情舞台。';
     const vObstacle = anchors.main_obstacle || '';
@@ -694,7 +899,7 @@
       <div class="og-vol-head">
         <div>
           <div class="og-vol-title" id="st${idx}_title">${esc(vTitle)}</div>
-          <div class="og-vol-meta"><span class="og-pill">待前卷完成</span><span>预估 ${esc(vCh)} 章 · 约 ${Math.round(vCh * 2.5) / 10} 万字</span></div>
+          <div class="og-vol-meta"><span class="og-pill">待前卷完成</span><span>暂无预估</span></div>
         </div>
         <div class="og-actions">
           <button type="button" class="og-tool is-ai" data-act="rewrite-vol" data-stage="${idx}"><svg class="ic " aria-hidden="true"><use href="#i-refresh"/></svg><span class="lbl">重写锚点</span></button>
@@ -710,6 +915,7 @@
         <div class="og-anchor" style="--c:#6A55C9"><b>破局跳板</b><p id="st${idx}_a4">${esc(vSpringboard)}</p></div>
       </div>`;
     route.appendChild(vol);
+    syncStageChapterControl(vol, stageData || null);
     syncStageSelector();
     if (!silent && window.toast) window.toast(`已新增第 ${idx} 卷阶段`);
   };
@@ -820,7 +1026,8 @@
       stages.push({
         stage_index: idx,
         title: (tEl ? tEl.textContent.trim() : '') || `第 ${idx} 卷`,
-        expected_chapters: idx === 1 ? 6 : 8,
+        expected_chapters: normalizeExpectedChapters(volEl.dataset.expectedChapters),
+        target_chapters: normalizeTargetChapters(volEl.dataset.targetChapters),
         anchors: {
           stage_goal: (a1 ? a1.textContent.trim() : (pEls[0] ? pEls[0].textContent.trim() : '')),
           main_obstacle: a2 ? a2.textContent.trim() : '',
@@ -905,7 +1112,7 @@
       <div class="og-vol-head">
         <div>
           <div class="og-vol-title" id="st${stageIdx}_title"></div>
-          <div class="og-vol-meta"><span class="og-pill${stageIdx === 1 ? ' is-now' : ''}">${stageIdx === 1 ? '当前攻坚卷' : '待前卷完成'}</span><span>预估 ${stageIdx === 1 ? 10 : 12} 章 · 约 ${stageIdx === 1 ? '2' : '2.5'} 万字</span></div>
+          <div class="og-vol-meta"><span class="og-pill${stageIdx === 1 ? ' is-now' : ''}">${stageIdx === 1 ? '当前攻坚卷' : '待前卷完成'}</span><span>暂无预估</span></div>
         </div>
         <div class="og-actions">
           <button type="button" class="og-tool is-ai" data-act="rewrite-vol" data-stage="${stageIdx}"><svg class="ic " aria-hidden="true"><use href="#i-refresh"/></svg><span class="lbl">重写锚点</span></button>
@@ -922,6 +1129,7 @@
       if (firstExtra) route.insertBefore(vol, firstExtra);
       else route.appendChild(vol);
     }
+    syncStageChapterControl(vol, null);
   }
 
   function fillFormWithSpec(spec) {
@@ -999,6 +1207,8 @@
         setElText('st1_a3', st1.anchors.climax_hook || '');
         setElText('st1_a4', st1.anchors.transition_springboard || '');
       }
+      const st1Card = document.querySelector('#og_route_list .og-vol[data-stage="1"]');
+      syncStageChapterControl(st1Card, st1);
       if (spec.stages.length > 1) {
         ensureBaseStageCard(2);
         const st2 = spec.stages[1];
@@ -1009,6 +1219,11 @@
           setElText('st2_a3', st2.anchors.climax_hook || '');
           setElText('st2_a4', st2.anchors.transition_springboard || '');
         }
+        const st2Card = document.querySelector('#og_route_list .og-vol[data-stage="2"]');
+        syncStageChapterControl(st2Card, st2);
+      } else {
+        const st2Card = document.querySelector('#og_route_list .og-vol[data-stage="2"]');
+        syncStageChapterControl(st2Card, null);
       }
       spec.stages.slice(2).forEach(extraStage => {
         window.addVolumeStage(extraStage, true);
@@ -1027,6 +1242,18 @@
   }
 
   async function ensureSpecSynced() {
+    const volEls = document.querySelectorAll('#og_route_list .og-vol[data-stage]');
+    for (const volEl of volEls) {
+      const parsed = readStageChapterTarget(volEl);
+      if (!parsed.valid || volEl.dataset.targetInvalid === '1') {
+        const stIdx = parseInt(volEl.dataset.stage || '1', 10) || 1;
+        volEl.dataset.targetInvalid = '1';
+        updateStageChapterHint(volEl);
+        const msg = `第 ${stIdx} 卷目标章节数无效：请输入 1～30 的整数，或留空使用自动模式`;
+        if (window.toast) window.toast(msg);
+        throw new Error(msg);
+      }
+    }
     const spec = collectSpecFromForm();
     const novelId = resolveNovelId((spec.meta && spec.meta.title) || 'current_novel');
     state.novelId = novelId;
@@ -1173,6 +1400,12 @@
 
     const listEl = getEl('beat_items_list');
     if (listEl) listEl.innerHTML = `<div class="og-empty">正在推导第 ${stIdx} 卷章节节拍…</div>`;
+    if (forceRegen && Array.isArray(cached)) {
+      const completedCount = cached.filter(b => b && b.is_generated).length;
+      if (completedCount > 0 && window.toast) {
+        window.toast(`本卷已完成 ${completedCount} 章，重新推演将保留这些章节`);
+      }
+    }
 
     try {
       const novelId = await ensureSpecSynced();
@@ -1188,6 +1421,11 @@
       if (state.dirtyBeats) delete state.dirtyBeats[stIdx];
       state.beatsByStage[stIdx] = beats;
       state.lastBeats = beats;
+      const volEl = document.querySelector(`#og_route_list .og-vol[data-stage="${stIdx}"]`);
+      if (volEl) {
+        delete volEl.dataset.targetPending;
+        updateStageChapterHint(volEl);
+      }
       renderBeatList(beats);
       if (state.currentStageIndex === stIdx) renderStationBeats(beats);
       saveOgDraft();
@@ -1242,7 +1480,13 @@
   window.regenerateStageBeats = async function(stageIndex) {
     const stIdx = parseInt(stageIndex || state.currentStageIndex || '1', 10) || 1;
     const request = state.beatRequest = {};
-    if (window.toast) window.toast(`正在重新规划第 ${stIdx} 卷节拍表…`);
+    const existing = state.beatsByStage && Array.isArray(state.beatsByStage[stIdx]) ? state.beatsByStage[stIdx] : [];
+    const completedCount = existing.filter(b => b && b.is_generated).length;
+    if (completedCount > 0 && window.toast) {
+      window.toast(`本卷已完成 ${completedCount} 章，重新推演将保留这些章节`);
+    } else if (window.toast) {
+      window.toast(`正在重新规划第 ${stIdx} 卷节拍表…`);
+    }
     try {
       const novelId = await ensureSpecSynced();
       if (request !== state.beatRequest) return;
@@ -1257,6 +1501,11 @@
       if (state.dirtyBeats) delete state.dirtyBeats[stIdx];
       state.beatsByStage[stIdx] = beats;
       state.lastBeats = beats;
+      const volEl = document.querySelector(`#og_route_list .og-vol[data-stage="${stIdx}"]`);
+      if (volEl) {
+        delete volEl.dataset.targetPending;
+        updateStageChapterHint(volEl);
+      }
       if (state.currentStageIndex === stIdx) renderStationBeats(beats);
       const drawer = getEl('beat_drawer');
       if (drawer && drawer.style.display !== 'none') renderBeatList(beats);
@@ -1312,6 +1561,8 @@
       return `<li class="og-beat ${kind}"><div class="og-beat-top"><span class="og-beat-no">第 ${b.chapter_offset || (idx + 1)} 章</span><span class="og-beat-name">${esc(b.title)}</span>${pill}</div><p>${esc(b.summary)}</p></li>`;
     }).join('');
     updateCounts();
+    const curVol = document.querySelector(`#og_route_list .og-vol[data-stage="${state.currentStageIndex}"]`);
+    if (curVol) updateStageChapterHint(curVol);
   }
 
   // =========================================================================
@@ -1984,6 +2235,7 @@
       }
       case 'rewrite-vol': window.rewriteStageAnchors(parseInt(el.dataset.stage || '1', 10)); break;
       case 'edit-vol': window.editStageAnchors(parseInt(el.dataset.stage || '1', 10), el); break;
+      case 'reset-vol-target': resetStageChapterTarget(el.closest('.og-vol[data-stage]')); break;
       case 'regen-beats': window.regenerateStageBeats(); break;
       case 'pause-stage': window.handleStageControl('toggle-pause'); break;
       case 'cancel-stage': window.handleStageControl('cancel'); break;
@@ -2008,6 +2260,29 @@
   document.addEventListener('input', (e) => {
     if (!e.target.closest || !e.target.closest('#view-original')) return;
     if (e.target.id === 'st4_stage_sel') return;
+    if (e.target.classList && e.target.classList.contains('og-chapter-target-inp')) {
+      const volEl = e.target.closest('.og-vol[data-stage]');
+      if (!volEl) return;
+      const parsed = readStageChapterTarget(volEl);
+      if (!parsed.valid) {
+        volEl.dataset.targetInvalid = '1';
+        updateStageChapterHint(volEl);
+        return;
+      }
+      const prevRaw = volEl.dataset.targetChapters || '';
+      const nextRaw = parsed.value !== null ? String(parsed.value) : '';
+      delete volEl.dataset.targetInvalid;
+      if (parsed.value !== null) volEl.dataset.targetChapters = nextRaw;
+      else delete volEl.dataset.targetChapters;
+      const stIdx = parseInt(volEl.dataset.stage || '1', 10) || 1;
+      const hasBeats = Array.isArray(state.beatsByStage && state.beatsByStage[stIdx]) && state.beatsByStage[stIdx].length > 0;
+      if (prevRaw !== nextRaw && hasBeats) {
+        volEl.dataset.targetPending = '1';
+      }
+      updateStageChapterHint(volEl);
+      saveOgDraft();
+      return;
+    }
     if (e.target.id === 'val_title') {
       if (guardDraftSwitch()) {
         e.target.value = state.runnerContext.title;
@@ -2064,8 +2339,8 @@
       characters: [{ id: 'char_key_1', name: '关键角色', relation_type: 'cp_love', role_desc: '', bond_or_conflict: '' }],
       ending: { climax_vision: '', core_dilemma: '', ultimate_cost: '', resolution_tone: '' },
       stages: [
-        { stage_index: 1, title: '第一卷：开篇启程', expected_chapters: 6, anchors: { stage_goal: '', main_obstacle: '', climax_hook: '', transition_springboard: '' } },
-        { stage_index: 2, title: '第二卷：发展与升级', expected_chapters: 8, anchors: { stage_goal: '', climax_hook: '' } },
+        { stage_index: 1, title: '第一卷：开篇启程', expected_chapters: null, target_chapters: null, anchors: { stage_goal: '', main_obstacle: '', climax_hook: '', transition_springboard: '' } },
+        { stage_index: 2, title: '第二卷：发展与升级', expected_chapters: null, target_chapters: null, anchors: { stage_goal: '', climax_hook: '' } },
       ],
     };
   }

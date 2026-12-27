@@ -85,3 +85,81 @@ def test_beat_drawer_no_redundant_regen_and_manual_edit(page, live_server):
     assert len([c for c in beat_calls if c[0] == "generate"]) == 2
 
     monitor.assert_no_errors("og_beats_edit")
+
+
+def test_target_below_completed_beats_warns_and_preserves(page, live_server):
+    """C2: 已完成 10 章而目标设为 6 时允许保存，重推前给非阻断提示并保留已完成节拍，按实际列表计数。"""
+    monitor = PageMonitor(page, "og_beats_completed_target")
+    toast_messages = []
+
+    def handle_spec(route):
+        if route.request.method == "PUT":
+            route.fulfill(status=200, content_type="application/json", body=json.dumps({"code": 200, "data": {}}))
+            return
+        route.continue_()
+
+    def handle_beats(route):
+        completed = [
+            {"chapter_offset": i, "title": f"已写{i}", "beat_type": "setup", "summary": f"事实{i}", "is_generated": True}
+            for i in range(1, 11)
+        ]
+        route.fulfill(status=200, content_type="application/json", body=json.dumps({
+            "code": 200, "data": {"stage_index": 1, "beats": completed}
+        }))
+
+    page.route("**/api/novel/original/spec", handle_spec)
+    page.route("**/api/novel/original/stage/beats", handle_beats)
+    page.goto(live_server)
+    page.wait_for_selector("#view-original.active")
+
+    page.evaluate("""() => {
+      window.__toasts = [];
+      const orig = window.toast;
+      window.toast = (msg) => { window.__toasts.push(String(msg)); if (orig) orig(msg); };
+      const d = {
+        novelId: '已写保护验证',
+        activeStation: 3,
+        currentStageIndex: 1,
+        beatsByStage: {
+          '1': Array.from({ length: 10 }, (_, i) => ({
+            chapter_offset: i + 1, title: '已写' + (i + 1), beat_type: 'setup', summary: '事实' + (i + 1), is_generated: true
+          }))
+        },
+        spec: {
+          schema_version: '2.0.0',
+          locked_fields: [],
+          meta: { title: '已写保护验证', genre: '都市言情' },
+          ideation: { logline: '测试' },
+          worldview: {},
+          protagonist: { name: '主角' },
+          characters: [],
+          ending: { climax_vision: '结局' },
+          stages: [{ stage_index: 1, title: '第一卷', expected_chapters: 12, target_chapters: null, anchors: {} }],
+        },
+      };
+      localStorage.setItem('novel_og_studio_draft_v2', JSON.stringify(d));
+    }""")
+    page.reload()
+    page.wait_for_selector("#view-original.active")
+    page.evaluate("""() => {
+      window.__toasts = [];
+      const orig = window.toast;
+      window.toast = (msg) => { window.__toasts.push(String(msg)); if (orig) orig(msg); };
+      goToStep(3);
+    }""")
+
+    inp = page.locator(".og-vol[data-stage='1'] .og-chapter-target-inp")
+    inp.fill("6")
+    expect(page.locator(".og-vol[data-stage='1'] .og-chapter-target-hint")).to_contain_text("已完成 10 章")
+
+    page.evaluate("goToStep(4, 1)")
+    expect(page.locator("#st4_beats_count")).to_have_text("共 10 章")
+    page.locator("#btn_regen_beats").click()
+    page.wait_for_timeout(300)
+
+    toast_messages = page.evaluate("window.__toasts || []")
+    assert any("已完成 10 章" in m and "保留" in m for m in toast_messages), f"未看到非阻断保护提示: {toast_messages}"
+    expect(page.locator("#st4_beats_count")).to_have_text("共 10 章")
+    expect(page.locator("#beats_list li").first).to_contain_text("已写1")
+    monitor.assert_no_errors("og_beats_completed_target")
+
