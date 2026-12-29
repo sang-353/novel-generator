@@ -1850,7 +1850,7 @@ def _remember_chapter(path, meta, chapters, revision, job, provider_id, index,
         view = material.story.memory
         ref = material.story.refs[index]
         if ref not in view.gaps:
-            return
+            return True
         services = Services(model or request, len, check, store)
         text = material.read_visible(ref)
         # Studio 复用已完成的整章抽取响应，普通续写按段分块请求。
@@ -1864,8 +1864,10 @@ def _remember_chapter(path, meta, chapters, revision, job, provider_id, index,
             store.save_memory(view)
         if ref in view.gaps:
             app.logger.warning("章节记忆尚未完整提取，已保留缺口")
+        return ref not in view.gaps
     except (MemoryUnavailable, OSError, UnicodeError):
         app.logger.warning("记忆文件无法安全更新，正文已保留")
+        return False
 
 
 def run_continuation_job(job, data):
@@ -2946,6 +2948,11 @@ def api_edit_chapter(name, idx):
         if not _backup_chapter(p.stem, idx, old_ch, meta=meta):
             return jsonify({"error": "快照保存失败，当前章节已保留"}), 500
 
+        if meta.get("stage_commits") and ((new_title and str(new_title).strip() != old_ch["title"])
+                                          or old_ch["content"].strip() != str(new_content).strip()):
+            from original_studio.story_plan import load_plan
+            if load_plan(p.stem)["approved"]:
+                meta["studio_edit_from"] = min(idx, meta.get("studio_edit_from", idx))
         if new_title is not None and str(new_title).strip():
             chapters[idx]["title"] = str(new_title).strip()
         chapters[idx]["content"] = str(new_content)
@@ -2975,7 +2982,7 @@ def _locked_novel_route(handler):
 
 
 _BUNDLE_LOCK = threading.RLock()
-_BUNDLE_SUFFIXES = (".md", ".spec.json", ".runtime.json", ".bible.json", ".memory.json")
+_BUNDLE_SUFFIXES = (".md", ".spec.json", ".runtime.json", ".bible.json", ".memory.json", ".plan.json")
 
 
 def _bundle_occupied(directory, stem):
@@ -3019,6 +3026,16 @@ def _move_novel_bundle(source, target, title=None):
                 spec = json.loads(raw)
                 spec.setdefault("meta", {})["title"] = title
                 raw = json.dumps(spec, ensure_ascii=False, indent=2).encode()
+            if suffix == ".plan.json" and title is not None:
+                plan = json.loads(raw)
+                if plan.get("book_id") != meta.get("snapshot_book_id"):
+                    raise IdentityConflict("规划与书籍身份不符，请核对备份")
+                for edition in ("approved", "draft"):
+                    if plan.get(edition):
+                        plan[edition]["meta"]["title"] = title
+                plan.pop("preview", None)
+                plan["version"] += 1
+                raw = json.dumps(plan, ensure_ascii=False, indent=2).encode()
             moving.append((src, target.parent / (target.stem + suffix), raw))
 
         for path in CHAPTER_BACKUP_DIR.glob("*.json"):

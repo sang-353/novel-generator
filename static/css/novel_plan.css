@@ -1,0 +1,26 @@
+.np-panel, .np-clues { margin: 20px 0; padding: 16px 20px; border: 1px solid var(--og-rule); border-radius: 12px; background: var(--og-well); }
+.np-panel, .np-clues, .np-review { line-height: 1.7; overflow-wrap: anywhere; font-size: 14px; color: var(--og-ink); }
+.np-line { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.np-line > b:first-child { font: 700 17px var(--og-serif); margin-right: auto; }
+.np-section { display: grid; margin-top: 16px; gap: 10px; border-top: 1px solid var(--og-rule); padding-top: 14px; }
+.np-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); }
+.np-field { display: grid; gap: 4px; font-size: 13px; color: var(--og-mute); min-width: 0; }
+.np-panel .np-input, .np-input { width: 100%; min-width: 0; font-size: 14px; line-height: 1.6; }
+.np-text { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.np-paper { background: var(--og-paper, white); padding: 10px 14px; border-radius: 8px; max-height: 42vh; overflow: auto; }
+.np-note { color: var(--og-mute); font-size: 13px; }
+.np-warn { color: var(--og-seal); }
+.np-clues { max-height: 36vh; overflow: auto; margin: 8px 18px; }
+.np-line .np-clue { flex: 1 1 140px; min-width: 0; }
+.np-line .np-first { width: 72px; }
+.np-clues .np-line { margin-bottom: 6px; }
+.np-review { padding-top: 0; }
+.np-volume { margin: 6px 0; }
+.np-volume > summary { cursor: pointer; font-weight: 600; }
+.np-panel .np-check, .np-review .np-check { width: auto; margin: 0 8px 0 0; }
+.np-stats { margin-top: 10px; font-variant-numeric: tabular-nums; }
+.np-highlight { background: #ffe6ac; color: #573c0e; }
+@media (max-width: 600px) {
+  .np-panel { padding: 12px; }
+  .np-line > b:first-child { flex-basis: 100%; }
+}

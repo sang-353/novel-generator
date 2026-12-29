@@ -350,7 +350,7 @@ def refine_spec_field(
 # 3. 阶段章节节拍表 (Beat List) 推导
 # =========================================================================
 
-def _stage_history(novel_id):
+def _stage_history(novel_id, stage_index=None, *, writing=False):
     """只从现稿及通过版本校验的证据构建规划素材。"""
     path = get_markdown_path(novel_id)
     with lock_novel(path.stem):
@@ -359,6 +359,31 @@ def _stage_history(novel_id):
         meta, chapters, _ = parse_novel(path, repair=False)
         material = _story_material(path, meta, chapters, "original")
     view = material.story.memory
+    if stage_index is not None:
+        ids = {record.get("chapter_id") for key, record in meta.get("stage_commits", {}).items()
+               if key.startswith(f"{stage_index}:")}
+        evidence = {d.source.refs[0]: d.facts for d in view.evidence if d.status == "complete"}
+        blocks = []
+        for idx, (ref, text) in enumerate(material.chapters):
+            if ref[0] not in ids:
+                continue
+            facts = evidence.get(ref, ())
+            lines = [f"{fact.text} 知情者{fact.known_by}" for fact in facts]
+            excerpt = text[:240] + "…" + text[-360:] if len(text) > 600 else text
+            blocks.append(f"第{idx + 1}章《{chapters[idx]['title']}》\n" + "\n".join(lines)
+                          + ("\n正文摘录：" if facts else "\n缺记忆，现稿：") + (excerpt if facts else text))
+        return "\n".join(blocks)
+    if writing:
+        entries = []
+        for delta in reversed(view.evidence):
+            if delta.status == "complete" and delta.source.refs[0] not in view.gaps:
+                for fact in delta.facts:
+                    data = json.loads(fact.text)
+                    entries.append(f"{data.get('value')} 知情者：{'、'.join(fact.known_by) or '未确认'}")
+                if sum(map(len, entries)) >= 1000:
+                    break
+        return "\n".join(reversed(entries))[-1400:] + (
+            "\n上章末：" + material.chapters[-1][1][-480:] if material.chapters else "")
     events = [fact.text for d in view.evidence if d.status == "complete"
               and d.source.refs[0] not in view.gaps for fact in d.facts]
     tail = material.chapters[-1][1][-1400:] if material.chapters else ""
@@ -410,6 +435,8 @@ def generate_stage_beats(
     expected_chapters = _parse_expected_chapters(target_stage.get("expected_chapters"))
     target_chapters = _parse_target_chapters(target_stage.get("target_chapters"), stage_index)
 
+    from .story_plan import load_plan
+    plan = load_plan(novel_id)
     rolling_summary = _stage_history(novel_id)
 
     stage_beats = runtime.get("beats_by_stage", {}).get(str(stage_index), [])
@@ -469,6 +496,16 @@ def generate_stage_beats(
         "不要输出任何额外解释文字。"
     )
 
+    if plan["approved"]:
+        user_prompt = user_prompt.split("这些是可调整建议")[0]
+        max_tokens = min(16000, max(4200, budget_chapters * 520 + 1000))
+        user_prompt += (
+            "先安排节奏。严格遵守批准章数、已确认章位、线索首次出现和各卷边界，逐章展开。"
+            "返回 JSON 对象 beats 数组。每章必含 title、beat_type、summary、focus 主戏、events 事件数组、"
+            "emotion 情绪表现、clues 当章线索原名数组。短支线须卷内收束。"
+            + json.dumps({"本卷": target_stage, "后续禁止提前": stages[stage_index:],
+                          "支线边界": spec["ideation"].get("subplot_boundary"), "结局": spec["ending"],
+                          "已排章位": stage_beats}, ensure_ascii=False))
     raw_beats, finish_reason = chat(
         [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}],
         max_tokens=max_tokens,
@@ -503,10 +540,16 @@ def generate_stage_beats(
             "planted_clues": [str(c) for c in (b.get("planted_clues") or [])],
             "is_generated": False,
             "invalidated_by": b.get("invalidated_by", []),
+            **{k: b.get(k) for k in ("focus", "events", "emotion", "clues")},
         })
 
     if not clean_beats:
         raise ValueError("未生成有效节拍，请重试")
+    if plan["approved"]:
+        for i, beat in enumerate(stage_beats):
+            if not beat.get("automatic") and i < len(clean_beats):
+                clean_beats[i].update({key: value for key, value in beat.items() if value})
+                clean_beats[i]["automatic"] = False
     return save_stage_beats(novel_id, stage_index, clean_beats, owner=owner, automatic=True)
 
 
@@ -530,11 +573,14 @@ def save_stage_beats(novel_id, stage_index, beats, *, owner=None, automatic=Fals
                     validate_chapter_title(beats[i]["title"])
                 same = i < len(old) and all(old[i].get(k) == beats[i].get(k)
                                             for k in ("title", "summary", "beat_type", "planted_clues"))
-                auto = automatic or (same and old[i].get("automatic") is True)
+                auto = ((automatic and beats[i].get("automatic") is not False)
+                        or (same and old[i].get("automatic") is True))
                 conditions = beats[i].get("invalidated_by") if automatic else (
                     old[i].get("invalidated_by") if auto else [])
                 normalized.append(dict(beats[i], chapter_offset=i + 1, automatic=auto,
                                        invalidated_by=conditions, is_generated=False, chapter_id=None, deleted=False))
+        from .story_plan import validate_beats
+        validate_beats(novel_id, stage_index, normalized)
         runtime["current_stage_index"] = stage_index
         runtime["current_stage_beats"] = normalized
         save_novel_runtime(novel_id, runtime)
@@ -551,7 +597,7 @@ def update_story_state_after_chapter(
     chapter_content: str,
     chapter_idx: int,
     provider_id: Optional[str] = None,
-    *, runtime=None, on_facts=None,
+    *, runtime=None, on_facts=None, screening=None,
 ) -> Dict[str, Any]:
     """单章落盘后触发微型增量抽取，更新 rolling_summary、characters_ledger 与 clues_ledger。"""
     if runtime is None:
@@ -578,15 +624,15 @@ def update_story_state_after_chapter(
         "关系另含 reason，伏笔另含稳定 clue_id 和 action（open 或 resolve）。没有则给空数组。"
     )
     try:
-        raw_delta, finish = chat(
-            [{"role": "system", "content": "你是一位敏锐的故事连续性与伏笔分析师。"}, {"role": "user", "content": prompt}],
-            max_tokens=3200,
-            json_mode=True,
-            provider_id=provider_id,
-        )
-        if finish == "length":
-            raise ValueError("truncated_delta")
-        delta_obj = extract_json(raw_delta)
+        delta_obj = screening
+        if delta_obj is None:
+            raw_delta, finish = chat(
+                [{"role": "system", "content": "你是一位敏锐的故事连续性与伏笔分析师。"}, {"role": "user", "content": prompt}],
+                max_tokens=3200, json_mode=True, provider_id=provider_id,
+            )
+            if finish == "length":
+                raise ValueError("truncated_delta")
+            delta_obj = extract_json(raw_delta)
         if not isinstance(delta_obj, dict):
             raise ValueError("invalid_delta")
         for key in ("new_clues", "resolved_clues", "character_updates"):
@@ -710,16 +756,18 @@ class StageRunner:
 
     def pause(self):
         self.is_paused = True
-        runtime = load_novel_runtime(self.novel_id)
-        runtime["status"] = "paused"
-        save_novel_runtime(self.novel_id, runtime)
+        with lock_novel(self.novel_id):
+            runtime = load_novel_runtime(self.novel_id)
+            runtime["status"] = "paused"
+            save_novel_runtime(self.novel_id, runtime)
         self.emit("status_change", {"status": "paused"})
 
     def resume(self):
         self.is_paused = False
-        runtime = load_novel_runtime(self.novel_id)
-        runtime["status"] = "writing"
-        save_novel_runtime(self.novel_id, runtime)
+        with lock_novel(self.novel_id):
+            runtime = load_novel_runtime(self.novel_id)
+            runtime["status"] = "writing"
+            save_novel_runtime(self.novel_id, runtime)
         self.emit("status_change", {"status": "writing"})
 
     def cancel(self):
@@ -748,13 +796,22 @@ class StageRunner:
             stage = next((s for s in spec["stages"] if s["stage_index"] == self.stage_index), None)
             if not stage:
                 raise ValueError(f"找不到第 {self.stage_index} 卷")
+            from .story_plan import load_plan, validate_beats
+            from .chapter_guard import writing_context, check_dependencies, retry_once, screen_chapter
+            plan = load_plan(stem)
+            guarded = bool(plan["approved"])
+            if plan["version"] and (not guarded or (plan.get("completion") or {}).get("completed")):
+                raise ValueError("请先批准写作规划或检查完结状态")
             runtime = load_novel_runtime(self.novel_id)
             validate_volume_name(stage["title"])
+            if runtime.get("pending_drafts"):
+                raise ValueError("请先选择待定正文草稿")
             beats = runtime["beats_by_stage"].get(str(self.stage_index), [])
             if not beats:
                 beats = generate_stage_beats(self.novel_id, self.stage_index, self.provider_id, owner=self.job_id)
                 runtime = load_novel_runtime(self.novel_id)
 
+            validate_beats(stem, self.stage_index, beats)
             self._check_cancelled()
             runtime["current_stage_index"] = self.stage_index
             runtime["current_stage_beats"] = beats
@@ -779,9 +836,39 @@ class StageRunner:
 
             def remember(position, facts):
                 runtime["story_state"]["source_revision"] = meta.get("story_revision")
-                _remember_chapter(md_path, meta, chapters, revision, {"id": self.job_id},
-                                  self.provider_id, position, cancelled=self._check_cancelled,
-                                  model=lambda _: json.dumps(facts, ensure_ascii=False))
+                for attempt in range(2 if guarded else 1):
+                    if attempt:
+                        try:
+                            facts = screen_chapter(chapters[position]["content"], "只提取正文明确事实", self.provider_id).get("facts")
+                        except Exception:
+                            facts = None
+                    if guarded and not facts:
+                        continue
+                    if _remember_chapter(md_path, meta, chapters, revision, {"id": self.job_id},
+                                         self.provider_id, position, cancelled=self._check_cancelled,
+                                         model=lambda _: json.dumps(facts, ensure_ascii=False)):
+                        runtime["memory_pending"] = None
+                        return
+                if guarded:
+                    runtime["memory_pending"] = {"index": position, "title": chapters[position]["title"]}
+                    save_novel_runtime(stem, runtime)
+                    raise ValueError(f"第{position + 1}章记忆重试失败，正文已保存，请补提后继续")
+
+            if guarded:
+                material = _story_material(md_path, meta, chapters, "original")
+                for pos, ref in enumerate(material.story.refs):
+                    if ref in material.story.memory.gaps:
+                        try:
+                            delta = screen_chapter(chapters[pos]["content"], "从现稿补提事实", self.provider_id)
+                        except Exception:
+                            delta = {}
+                        remember(pos, delta.get("facts") if isinstance(delta, dict) else None)
+                        save_novel_runtime(stem, runtime)
+                runtime["memory_pending"] = None
+                check_dependencies(stem, meta, chapters, runtime, plan, self.provider_id)
+                if "studio_edit_from" in meta:
+                    meta.pop("studio_edit_from")
+                    revision = _write_generated(md_path, meta, chapters, revision)
 
             for offset, beat in enumerate(beats, 1):
                 if beat.get("deleted"):
@@ -799,7 +886,8 @@ class StageRunner:
                     beat.update(is_generated=True, global_chapter_idx=pos + 1)
                     update_story_state_after_chapter(stem, beat["title"], chapters[pos]["content"],
                                                      pos + 1, self.provider_id, runtime=runtime,
-                                                     on_facts=lambda facts: remember(pos, facts))
+                                                     on_facts=lambda facts: remember(pos, facts),
+                                                     screening={} if guarded else None)
                     continue
 
                 while self.is_paused:
@@ -837,13 +925,19 @@ class StageRunner:
                 if clues:
                     direction += f"（可选伏笔：{clues}）"
 
+                if guarded:
+                    context = writing_context(plan, self.stage_index, beats, offset, _stage_history(stem, writing=True))
+                    clues = ""
+                    direction = beat.get("summary") or ""
+                    task += "\n" + writing_context(plan, self.stage_index, beats, offset, drafting=True)
+
                 def writing_messages(sofar):
                     messages, self.context_usage = compose(
                         material, ORIGINAL_SYS.replace("开头用「第X章」或「第X章 标题」作为标题行，", ""), task,
                         author=(setting, style_rule) if style_rule.strip() else (setting,), direction=direction,
-                        hint=clues, sofar=sofar, locked=not beat.get("automatic"),
+                        hint=clues, sofar=sofar, locked=guarded or not beat.get("automatic"),
                         characters=tuple(str(c["name"]) for c in [protagonist, *cast] if c.get("name")),
-                        invalidated_by=beat.get("invalidated_by") or (), upcoming=beats[offset:offset+2])
+                        invalidated_by=beat.get("invalidated_by") or (), upcoming=() if guarded else beats[offset:offset+2])
                     return messages
 
                 def on_token(token):
@@ -851,6 +945,8 @@ class StageRunner:
                     self.emit("token", {"token": token})
 
                 # 生成正文
+                if guarded and commit_key in runtime.get("rewrite_attempts", {}):
+                    raise ValueError("本章已用完一次重写，请核对已有草稿或恢复快照")
                 body = generate_text(
                     writing_messages,
                     max_chars=int(per_words * 1.5),
@@ -858,9 +954,52 @@ class StageRunner:
                     on_chunk=on_token,
                 )
 
+                screening = None
+                if guarded:
+                    self._check_cancelled()
+                    def rewrite(issues):
+                        self._check_cancelled()
+                        messages = writing_messages("")
+                        messages.append({"role": "user", "content": "一次合并修复全部问题，输出完整正文。"
+                                         + "\n".join(issues) + "\n原稿：" + body})
+                        # 请求前原子记账。即使进程在收包前退出，重启也只能回到选稿。
+                        with lock_novel(stem):
+                            self._check_cancelled()
+                            saved = load_novel_runtime(stem)
+                            if saved.get("pending_drafts") or commit_key in saved.get("rewrite_attempts", {}):
+                                raise ValueError("本章已发起重写，请核对待选稿")
+                            runtime.setdefault("rewrite_attempts", {})[commit_key] = 1
+                            draft = runtime["pending_drafts"] = dict(
+                                original=body, rewrite="", title=ch_title, stage_index=self.stage_index,
+                                chapter_offset=offset, version=plan["version"], revision=revision,
+                                token=uuid.uuid4().hex, issues=["重写中断或未完成，次数已用完，只能选择原稿", *issues])
+                            save_novel_runtime(stem, runtime)
+                        rewritten, finish = chat(messages, max_tokens=8000, provider_id=self.provider_id,
+                                                 stream=True, on_chunk=on_token, attempts=1)
+                        self._check_cancelled()
+                        if finish != "stop" or not (rewritten or "").strip():
+                            raise ValueError("改稿未完成，重写次数已用完，请选择原稿")
+                        draft.update(rewrite=rewritten, issues=["改稿核验尚未完成，请核对两稿", *issues])
+                        save_novel_runtime(stem, runtime)
+                        return rewritten
+                    key = (offset in (1, len(beats)) or beat.get("beat_type") in ("climax", "transition")
+                           or bool(beat.get("clues") or beat.get("planted_clues"))
+                           or any(tag in direction + str(beat.get("emotion") or "")
+                                  for tag in ("含泪", "转折", "揭穿", "和好", "坦白", "分手", "告别", "摊牌")))
+                    result = retry_once(body, context, key, self.provider_id, rewrite,
+                                        rewrite_used=commit_key in runtime.get("rewrite_attempts", {}))
+                    self._check_cancelled()
+                    if result.get("issues"):
+                        runtime["pending_drafts"].update(result)
+                        save_novel_runtime(stem, runtime)
+                        raise ValueError("重写后仍有偏移，请核对两份草稿后选择")
+                    body, screening = result["body"], result["delta"]
+
                 # 正文落盘
                 with lock_novel(stem):
                     self._check_cancelled()
+                    if guarded and load_plan(stem)["version"] != plan["version"]:
+                        raise ValueError("批准版已变更，请重新核对节拍")
                     meta["current_volume"] = self.stage_index
                     chapters.append({"title": ch_title, "content": body, "volume": stage["title"]})
                     ensure_identities(meta, chapters)
@@ -871,12 +1010,15 @@ class StageRunner:
                     meta["words"] = meta["total_words"] = sum(len(re.sub(r"\s", "", c["content"])) for c in chapters)
                     meta["updated_at"] = now_iso()
                     revision = _write_generated(md_path, meta, chapters, revision)
+                    if runtime.get("pending_drafts"):
+                        runtime["pending_drafts"] = None
+                        save_novel_runtime(stem, runtime)
 
                 # 更新故事状态与节拍标记
                 beat.update(is_generated=True, global_chapter_idx=global_idx, chapter_id=cid)
                 new_story_state = update_story_state_after_chapter(
                     self.novel_id, ch_title, body, global_idx, self.provider_id, runtime=runtime,
-                    on_facts=lambda facts: remember(global_idx - 1, facts)
+                    on_facts=lambda facts: remember(global_idx - 1, facts), screening=screening
                 )
                 runtime["story_state"] = new_story_state
 
@@ -970,8 +1112,14 @@ def evaluate_stage_checkpoint(novel_id: str, stage_index: int, provider_id: Opti
         raise ValueError(f"未找到第 {stage_index} 阶段")
 
     anchors = curr_stage.get("anchors") or {}
-    history = _stage_history(novel_id)
-
+    from .story_plan import load_plan
+    plan = load_plan(novel_id)
+    history = _stage_history(novel_id, stage_index if plan["approved"] else None)
+    if plan["approved"]:
+        history = ("初始规划：" + json.dumps(plan["initial"], ensure_ascii=False)
+                   + "\n批准版本：" + json.dumps(spec, ensure_ascii=False)
+                   + "\n本卷节拍：" + json.dumps(runtime["beats_by_stage"].get(str(stage_index)), ensure_ascii=False)
+                   + "\n逐章实证（区分原定与实际）：" + history)
     prompt = (
         f"作品：《{spec.get('meta', {}).get('title')}》 阶段：第 {stage_index} 卷《{curr_stage.get('title')}》\n"
         f"原设阶段目标：{anchors.get('stage_goal')}\n"
@@ -1026,6 +1174,9 @@ def apply_checkpoint_writeback(novel_id: str, stage_index: int, spec_modificatio
         if not spec:
             raise ValueError("未找到小说设定集")
 
+        from .story_plan import load_plan
+        if load_plan(novel_id)["approved"]:
+            raise ValueError("请在规划预览中确认调整，保留作者批准版")
         stages = spec_modifications.get("stages") if isinstance(spec_modifications, dict) else None
         if not isinstance(stages, list):
             raise ValueError("缺少下一卷修订内容")

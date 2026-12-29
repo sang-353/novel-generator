@@ -125,6 +125,7 @@ def validate_spec(data: Any) -> Dict[str, Any]:
         "reader_expectation": str(ideation.get("reader_expectation") or "").strip(),
         "theme": str(ideation.get("theme") or "").strip(),
         "tone": str(ideation.get("tone") or "").strip(),
+        "subplot_boundary": str(ideation.get("subplot_boundary") or "").strip(),
     }
 
     worldview = data.get("worldview") if isinstance(data.get("worldview"), dict) else {}
@@ -171,12 +172,20 @@ def validate_spec(data: Any) -> Dict[str, Any]:
             st_idx = int(st.get("stage_index") or (idx + 1))
             st_title = str(st.get("title") or f"第 {st_idx} 阶段").strip()
             anchors = st.get("anchors") if isinstance(st.get("anchors"), dict) else {}
+            clues = st.get("clues", [])
+            if not isinstance(clues, list) or any(
+                not isinstance(c, dict) or not isinstance(c.get("text"), str) or not c["text"].strip()
+                or type(c.get("earliest")) is not int or not 1 <= c["earliest"] <= 30 for c in clues
+            ):
+                raise ValueError(f"第 {st_idx} 卷线索须包含内容及最早章（1～30）")
             normalized_stages.append({
                 "stage_index": st_idx,
                 "title": st_title,
                 "expected_chapters": _parse_expected_chapters(st.get("expected_chapters")),
                 "target_chapters": _parse_target_chapters(st.get("target_chapters"), st_idx),
+                "clues": [{"text": c["text"].strip(), "earliest": c["earliest"]} for c in clues],
                 "anchors": {
+                    **{k: str(anchors.get(k) or "").strip() for k in ("key_events", "relationships", "boundary")},
                     "stage_goal": str(anchors.get("stage_goal") or "").strip(),
                     "main_obstacle": str(anchors.get("main_obstacle") or "").strip(),
                     "climax_hook": str(anchors.get("climax_hook") or "").strip(),
@@ -222,6 +231,10 @@ def validate_runtime(data: Any) -> Dict[str, Any]:
                 "title": str(b.get("title") or f"第 {idx + 1} 章").strip(),
                 "beat_type": str(b.get("beat_type") or "setup"),
                 "summary": str(b.get("summary") or "").strip(),
+                "focus": str(b.get("focus") or "").strip(),
+                "emotion": str(b.get("emotion") or "").strip(),
+                **{k: [str(v).strip() for v in b[k] if str(v).strip()] if isinstance(b.get(k), list)
+                   else [] for k in ("events", "clues")},
                 "planted_clues": [str(c) for c in (b.get("planted_clues") or [])],
                 "automatic": b.get("automatic") is True,
                 "invalidated_by": [v for v in b["invalidated_by"] if isinstance(v, str) and v.strip()]
@@ -246,6 +259,14 @@ def validate_runtime(data: Any) -> Dict[str, Any]:
         beats_by_stage[str(current_stage_index)] = current_stage_beats
 
     checkpoints = data.get("checkpoints") if isinstance(data.get("checkpoints"), list) else []
+    pending = data.get("pending_drafts") if isinstance(data.get("pending_drafts"), dict) else None
+    attempts = data.get("rewrite_attempts", {})
+    if not isinstance(attempts, dict) or any(value != 1 for value in attempts.values()):
+        raise ValueError("章节重写记录损坏")
+    attempts = attempts.copy()
+    if pending and pending.get("stage_index") and pending.get("chapter_offset"):
+        # 旧版本仅在重写完成后才生成待选稿，选稿后仍需保留记录。
+        attempts[f"{pending['stage_index']}:{pending['chapter_offset']}"] = 1
 
     return {
         "schema_version": schema_version,
@@ -256,6 +277,10 @@ def validate_runtime(data: Any) -> Dict[str, Any]:
         "beats_by_stage": beats_by_stage,
         "story_state": normalized_story_state,
         "checkpoints": checkpoints,
+        "pending_drafts": pending,
+        "rewrite_attempts": attempts,
+        "memory_pending": data.get("memory_pending") if isinstance(data.get("memory_pending"), dict) else None,
+        "dependency_conflicts": [v for v in data.get("dependency_conflicts") or [] if isinstance(v, str)],
     }
 
 

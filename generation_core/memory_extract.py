@@ -12,13 +12,16 @@ evidence 必须展示兑现过程，禁止仅引用关键词。忽略未来计�
 
 def _facts(reply, text):
     rows = json.loads(reply)
+    if isinstance(rows, dict):
+        rows = rows.get("facts")
     if not isinstance(rows, list):
         raise ValueError("invalid_response")
+    valid = False
     for row in rows:
         if not isinstance(row, dict):
-            raise ValueError("invalid_row")
-        kind = row["kind"]
-        if kind == "plan":
+            continue
+        kind = row.get("kind")
+        if kind not in ("event", "character", "relationship", "clue"):
             continue
         keys = ["value", "evidence"]
         if kind in ("character", "relationship"):
@@ -27,15 +30,21 @@ def _facts(reply, text):
             keys.append("reason")
         if kind == "clue":
             keys.append("action")
-            if row["action"] not in ("open", "resolve"):
-                raise ValueError("invalid_action")
+            if row.get("action") not in ("open", "resolve"):
+                continue
         data = {k: row[k].strip() for k in keys if isinstance(row.get(k), str) and row[k].strip()}
         if len(data) != len(keys) or data["evidence"] not in text:
-            raise ValueError("missing_evidence")
+            continue
         known = row.get("known_by", [])
-        if not isinstance(known, list):
-            raise ValueError("invalid_knowledge")
-        yield Fact(json.dumps(data, ensure_ascii=False), tuple(known), kind, row.get("clue_id", ""))
+        if not isinstance(known, list) or not all(isinstance(name, str) and name.strip() for name in known):
+            continue
+        clue_id = row.get("clue_id") if kind == "clue" else ""
+        if kind == "clue" and not (isinstance(clue_id, str) and clue_id.strip()):
+            continue
+        valid = True
+        yield Fact(json.dumps(data, ensure_ascii=False), tuple(known), kind, clue_id)
+    if rows and not valid:
+        raise ValueError("missing_evidence")
 
 
 def _spans(text, limit):

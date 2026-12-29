@@ -6,6 +6,9 @@ import time
 from typing import Any, Dict
 
 from flask import Blueprint, Response, jsonify, request
+from app import book_busy, lock_novel
+from .story_plan import load_plan, save_plan
+from .plan_routes import plan_action, plan_status
 
 from app import validate_volume_name, _request_int, _guard_private_novel, get_provider, sanitize_filename, safe_novel_path, read_meta_only, _request_token, privacy_token_valid
 from original_studio.engine import (
@@ -34,6 +37,8 @@ from original_studio.models import (
 )
 
 original_studio_bp = Blueprint("original_studio", __name__, url_prefix="/api/novel/original")
+original_studio_bp.add_url_rule("/plan", view_func=plan_status, methods=["GET"])
+original_studio_bp.add_url_rule("/plan", view_func=plan_action, methods=["POST"])
 
 
 # =========================================================================
@@ -86,8 +91,25 @@ def api_save_spec():
             for stage in spec_data["stages"]:
                 if isinstance(stage, dict) and stage.get("title"):
                     validate_volume_name(stage["title"])
-        save_novel_spec(stem, spec_data)
+        with lock_novel(stem):
+            state = load_plan(stem)
+            if book_busy(stem) or (state["version"] and not state.get("diagnostic_only")):
+                raise RuntimeError("写作中或已启用规划，请在工作台预览并批准修改")
+            previous = load_novel_spec(stem)
+            if previous and isinstance(spec_data, dict):
+                if isinstance(spec_data.get("ideation"), dict):
+                    spec_data["ideation"].setdefault("subplot_boundary", previous["ideation"].get("subplot_boundary", ""))
+                for stage, old in zip(spec_data.get("stages") or [], previous["stages"]):
+                    if isinstance(stage, dict) and stage.get("title") == old.get("title"):
+                        stage.setdefault("clues", old.get("clues", []))
+                        anchors = stage.setdefault("anchors", {})
+                        if isinstance(anchors, dict):
+                            for key in ("key_events", "relationships", "boundary"):
+                                anchors.setdefault(key, old["anchors"].get(key, ""))
+            save_novel_spec(stem, spec_data)
         return jsonify({"code": 200, "msg": "spec saved successfully", "data": {"novel_id": stem}})
+    except RuntimeError as err:
+        return jsonify({"code": 409, "error": str(err)}), 409
     except ValueError as e:
         return jsonify({"code": 400, "error": f"设定集校验失败: {str(e)}"}), 400
     except Exception as e:
@@ -197,13 +219,23 @@ def api_stage_beats():
     stem = sanitize_filename(novel_id)
     try:
         load_novel_runtime(stem)
-    except RuntimeUnavailable as exc:
+        plan = load_plan(stem)
+        if plan["version"] and not plan.get("diagnostic_only") and (not plan["approved"] or data.get("version") != plan["version"]):
+            raise RuntimeError("请确认最新规划并刷新节拍表")
+        if plan["approved"] and action == "save" and data.get("confirm") is not True:
+            raise RuntimeError("请明确确认本卷节拍")
+    except RuntimeError as exc:
         return jsonify({"code": 409, "error": str(exc)}), 409
     if action == "generate":
         provider_id = data.get("provider_id")
         try:
+            if plan.get("confirmed_beats", {}).get(str(stage_index)):
+                raise RuntimeError("本卷已有确认节拍，请在编辑器中调整")
             beats = generate_stage_beats(stem, stage_index, provider_id)
             return jsonify({"code": 200, "msg": "beats generated", "data": {"stage_index": stage_index, "beats": beats}})
+        except (RuntimeError, ValueError) as exc:
+            code = 409 if isinstance(exc, RuntimeError) else 400
+            return jsonify(code=code, error=str(exc)), code
         except Exception as e:
             return jsonify({"code": 500, "error": f"生成节拍表失败: {str(e)}"}), 500
 
@@ -212,11 +244,20 @@ def api_stage_beats():
         if not isinstance(beats_list, list):
             return jsonify({"code": 400, "error": "action 为 save 时 beats 必须为数组"}), 400
         try:
-            beats_list = save_stage_beats(stem, stage_index, beats_list)
+            with lock_novel(stem):
+                if load_plan(stem)["version"] != plan["version"]:
+                    raise RuntimeError("规划已变化，请重新编辑节拍")
+                beats_list = save_stage_beats(stem, stage_index, beats_list)
+                if plan["approved"]:
+                    plan.setdefault("confirmed_beats", {})[str(stage_index)] = beats_list
+                    save_plan(stem, plan)
+                    version = plan["version"]
+                else:
+                    version = 0
         except (ValueError, RuntimeError) as exc:
             code = 409 if isinstance(exc, RuntimeError) else 400
             return jsonify({"code": code, "error": str(exc)}), code
-        return jsonify({"code": 200, "msg": "beats saved", "data": {"stage_index": stage_index, "beats": beats_list}})
+        return jsonify({"code": 200, "msg": "beats saved", "data": {"stage_index": stage_index, "beats": beats_list, "version": version}})
 
     else:
         return jsonify({"code": 400, "error": f"未知 action: {action}"}), 400
@@ -239,6 +280,21 @@ def api_stage_start():
     stem = sanitize_filename(novel_id)
     try:
         load_novel_runtime(stem)
+        plan = load_plan(stem)
+        if plan["version"] and not plan.get("diagnostic_only") and (
+                not plan["approved"] or plan.get("completion", {}).get("completed")):
+            raise RuntimeError("请先批准规划或确认新增卷")
+        if plan["approved"]:
+            confirmed = plan.get("confirmed_beats", {}).get(str(stage_index))
+            beats = load_novel_runtime(stem)["beats_by_stage"].get(str(stage_index), [])
+            if not confirmed or len(confirmed) != len(beats):
+                raise RuntimeError("请先核对并保存本卷节拍")
+            keys = ("title", "summary", "focus", "events", "emotion", "clues", "planted_clues")
+            if any(any(a.get(key) != b.get(key) for key in keys)
+                   for a, b in zip(confirmed, beats) if not b.get("is_generated")):
+                raise RuntimeError("节拍已更新，请重新确认")
+            if data.get("version", plan["version"]) != plan["version"]:
+                raise RuntimeError("规划版本过期，请重新核对")
         runner = start_stage_generation(stem, stage_index, provider_id)
         return jsonify({
             "code": 202,
@@ -373,6 +429,9 @@ def api_stage_checkpoint():
     elif action == "accept_and_writeback":
         spec_modifications = data.get("spec_modifications") or {}
         try:
+            plan = load_plan(stem)
+            if plan["version"] and not plan.get("diagnostic_only"):
+                raise RuntimeError("已启用规划，请逐项预览并确认修订")
             apply_checkpoint_writeback(stem, stage_index, spec_modifications)
             return jsonify({
                 "code": 200,

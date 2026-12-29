@@ -292,6 +292,7 @@
   };
 
   window.goToStep = function(stepNum, stageIdx) {
+    if (stepNum === 4) NovelPlanStudio.enter();
     if (stageIdx !== undefined && stageIdx !== null) {
       window.selectStage(stageIdx);
     }
@@ -1257,6 +1258,7 @@
     const spec = collectSpecFromForm();
     const novelId = resolveNovelId((spec.meta && spec.meta.title) || 'current_novel');
     state.novelId = novelId;
+    if (await NovelPlanStudio.useApproved(novelId)) return novelId;
     await window.api('/api/novel/original/spec', 'PUT', {
       novel_id: novelId,
       spec: spec,
@@ -1377,6 +1379,7 @@
         beat_type: typeSel ? typeSel.value : 'setup',
         summary: sumInp ? sumInp.value.trim() : '',
         planted_clues: clues,
+        ...NovelPlanStudio.readBeat(card),
       });
     });
     return items;
@@ -1385,12 +1388,27 @@
   window.openBeatDrawer = async function(stageIndex, forceRegen) {
     const stIdx = parseInt(stageIndex || state.currentStageIndex || '1', 10) || 1;
     state.drawerStageIndex = stIdx;
-    const request = state.beatRequest = {};
+    const request = state.beatRequest = { loadingDrawer: true };
     const drawer = getEl('beat_drawer');
     const mask = getEl('beat_drawer_mask');
+    const confirm = drawer?.querySelector('.og-drawer-foot .is-primary');
+    if (confirm) confirm.disabled = true;
     if (drawer) drawer.style.display = 'flex';
     if (mask) mask.style.display = 'block';
 
+    try {
+      await NovelPlanStudio.openClues(stIdx);
+      if (request !== state.beatRequest) return;
+      await loadBeatDrawer(stIdx, forceRegen, request);
+    } catch (err) {
+      if (request === state.beatRequest) toast(err.message);
+    } finally {
+      request.loadingDrawer = false;
+      if (confirm && !state.beatRequest?.loadingDrawer) confirm.disabled = false;
+    }
+  };
+
+  async function loadBeatDrawer(stIdx, forceRegen, request) {
     const cached = state.beatsByStage && state.beatsByStage[stIdx];
     if (!forceRegen && Array.isArray(cached) && (cached.length || state.dirtyBeats?.[stIdx])) {
       state.lastBeats = cached;
@@ -1413,6 +1431,7 @@
       const res = await window.api('/api/novel/original/stage/beats', 'POST', {
         novel_id: novelId,
         stage_index: stIdx,
+        ...NovelPlanStudio.beatPayload('generate'),
         action: 'generate',
         provider_id: currentProviderId(),
       });
@@ -1433,7 +1452,7 @@
       if (request !== state.beatRequest) return;
       if (listEl) listEl.innerHTML = `<div class="og-empty" style="color:var(--og-seal)">节拍表加载失败：${esc(err.message)}。可点击下方「重新推演节拍」重试，或点「+ 新增一章」手动编写。</div>`;
     }
-  };
+  }
 
   window.closeBeatDrawer = function() {
     const drawer = getEl('beat_drawer');
@@ -1443,13 +1462,14 @@
   };
 
   window.confirmBeatDrawer = async function() {
+    if (state.beatRequest?.loadingDrawer) return;
     const stIdx = parseInt(state.drawerStageIndex || state.currentStageIndex || '1', 10) || 1;
-    const request = state.beatRequest = {};
     const edited = collectBeatsFromDrawer();
     if (!edited.length) {
       window.toast?.('节拍表不能为空，请添加章节后再保存');
       return;
     }
+    const request = state.beatRequest = {};
     state.beatsByStage[stIdx] = edited;
     state.lastBeats = edited;
     (state.dirtyBeats ||= {})[stIdx] = true;
@@ -1459,10 +1479,12 @@
       if (request !== state.beatRequest) return;
       const result = await window.api('/api/novel/original/stage/beats', 'POST', {
         novel_id: novelId, stage_index: stIdx, action: 'save', beats: edited,
+        ...NovelPlanStudio.beatPayload('save'),
       });
       if (request !== state.beatRequest) return;
       const saved = result.data?.beats;
       if (!Array.isArray(saved) || !saved.length) throw Error('未收到已保存的节拍表');
+      if (result.data.version) await NovelPlanStudio.refresh();
       state.manualBeats = true;
       delete state.dirtyBeats[stIdx];
       state.beatsByStage[stIdx] = saved;
@@ -1542,6 +1564,7 @@
           <button type="button" class="og-tool" data-beat-act="remove" data-beat-idx="${idx}"${locked}>${locked ? '已生成' : '移除'}</button>
         </div>
         <div class="og-beat-edit-fields">
+          ${NovelPlanStudio.editBeats(b, locked)}
           <input type="text" class="og-input og-beat-title-inp"${locked} placeholder="章节标题" value="${esc(b.title || '')}">
           <textarea class="og-input og-beat-summary-inp"${locked} rows="2" placeholder="本章节拍梗概与核心冲突">${esc(b.summary || '')}</textarea>
           <input type="text" class="og-input og-beat-clues-inp"${locked} placeholder="伏笔（顿号或逗号分隔，可留空）" value="${esc(cluesStr)}">
@@ -1703,6 +1726,7 @@
   };
 
   function finishStageRun(status, stIdx, detail) {
+    NovelPlanStudio.refresh().catch(err => toast(err.message));
     clearTimeout(state.runnerRetry);
     state.eventSource?.close();
     state.eventSource = null;
@@ -1901,6 +1925,7 @@
     try {
       const novelId = await ensureSpecSynced();
       const res = await window.api('/api/novel/original/stage/start', 'POST', {
+        ...NovelPlanStudio.beatPayload('start'),
         novel_id: novelId,
         stage_index: stIdx,
         provider_id: currentProviderId(),
@@ -1937,10 +1962,16 @@
     if (modal) modal.style.display = 'flex';
 
     const reportEl = getEl('checkpoint_report_body');
+    NovelPlanStudio.resetReview();
     if (reportEl) reportEl.innerHTML = `<div class="og-empty">正在对照原定锚点复盘第 ${stIdx} 卷正文…</div>`;
 
     try {
       const novelId = await ensureSpecSynced();
+      if (NovelPlanStudio.active(novelId)) {
+        checkpoint.novelId = novelId;
+        checkpoint.planned = true;
+        return await NovelPlanStudio.reviewChanges(stIdx, () => state.checkpoint === checkpoint);
+      }
       const res = await window.api('/api/novel/original/stage/checkpoint', 'POST', {
         novel_id: novelId,
         stage_index: stIdx,
@@ -1978,6 +2009,7 @@
   window.acceptCheckpointWriteback = async function(stageIndex) {
     const stIdx = parseInt(stageIndex || state.checkpointStageIndex || state.currentStageIndex || '1', 10) || 1;
     const check = state.checkpoint;
+    if (check?.planned) return NovelPlanStudio.reviewChanges(stIdx, () => state.checkpoint === check);
     const adj = check?.advice;
     const stages = collectSpecFromForm().stages;
     const nextIdx = stIdx + 1;
@@ -2635,6 +2667,15 @@
   // =========================================================================
   function initOriginalStudio() {
     bindDraftBoxEvents();
+    NovelPlanStudio.init({
+      collect: collectSpecFromForm, provider: currentProviderId,
+      apply(spec, beats) {
+        fillFormWithSpec(spec);
+        state.beatsByStage = beats || {};
+        state.dirtyBeats = {};
+        window.selectStage(state.currentStageIndex);
+      },
+    });
     bindBeatDrawerEvents();
     if (!window.restoreOgDraft()) {
       window.loadDemo('romance', true);

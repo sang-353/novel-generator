@@ -8,6 +8,7 @@
 <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
 <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon.png">  <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" href="/static/css/original_studio.css">
+  <link rel="stylesheet" href="/static/css/novel_plan.css">
 </head>
 <body>
 <a class="skip-link" href="#main">跳到主内容</a>
@@ -183,6 +184,10 @@
 </div>
 <div id="station_3" class="og-panel station-panel" style="display:none;">
   <h3 class="og-title">航线路标</h3>
+  <div class="np-panel">
+    <div class="np-line"><b>全书计划</b><button type="button" class="og-btn sm" id="np_open">核对初稿与当前计划</button></div>
+    <div id="np_plan" hidden></div>
+  </div>
   <p class="og-lede">先定终局，再把全书拆成若干卷。每一卷有一个目标、一道阻力、一次高潮和一个通向下一卷的跳板。</p>
   <div class="og-section">
     <div class="og-section-head"><h4 class="og-section-title">全书终局<small>大结局走向与贯穿主线</small></h4></div>
@@ -239,6 +244,14 @@
 </div>
 <div id="station_4" class="og-panel station-panel" style="display:none;">
   <h3 class="og-title">阶段写作台</h3>
+  <section class="np-panel">
+    <div class="np-line"><b>全书进度</b><button type="button" class="og-btn sm" id="np_refresh">刷新进度</button>
+      <button type="button" class="og-btn sm" id="np_diagnose">旧书诊断与试写</button>
+      <button type="button" class="og-btn sm" id="np_edit">编辑计划</button></div>
+    <div id="np_progress" aria-live="polite"></div>
+    <div id="np_recovery"></div>
+    <div id="np_routes"></div>
+  </section>
   <p class="og-lede">先确认本卷的章节节拍，再按节拍逐章写作。写完高潮与跳板后会暂停，等你复盘再进入下一卷。</p>
   <div class="og-volbar"><div class="og-volbar-title" id="st4_cur_title">第一卷 · 试探同居与薄荷微风</div><div class="og-actions"><select id="st4_stage_sel" class="og-select-inline" aria-label="切换当前攻坚分卷"></select><span class="og-pill is-now" id="st4_status_tag">节拍就绪，待攻坚</span></div></div>
 
@@ -1010,6 +1023,7 @@
 <div id="beat_drawer_mask" class="og og-mask" style="display:none;" onclick="closeBeatDrawer()"></div>
 <div id="beat_drawer" class="og og-drawer" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="beat_drawer_title">
   <div class="og-drawer-head"><div><h3 id="beat_drawer_title">本卷章节节拍表</h3><p>写作将严格按节拍逐章推进</p></div><button type="button" class="og-tool icon" onclick="closeBeatDrawer()" aria-label="关闭"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg></button></div>
+  <div id="np_clues" class="np-clues" hidden></div>
   <div id="beat_items_list" class="og-drawer-list"></div>
   <div class="og-drawer-foot"><button type="button" class="og-btn sm" id="btn_add_beat_item">+ 新增一章</button><button type="button" class="og-btn sm" onclick="openBeatDrawer(undefined, true)"><svg class="ic " aria-hidden="true"><use href="#i-refresh"/></svg>重新推演节拍</button><button type="button" class="og-btn is-primary sm" onclick="confirmBeatDrawer()"><svg class="ic " aria-hidden="true"><use href="#i-check"/></svg>确认节拍</button></div>
 </div>
@@ -1018,6 +1032,7 @@
   <div class="og-dialog" role="dialog" aria-modal="true" aria-labelledby="chk_title">
     <div class="og-dialog-head"><div><h3 id="chk_title">阶段复盘</h3><p>对照原定锚点，检查本卷实际写成了什么。</p></div><button type="button" class="og-tool icon" onclick="closeCheckpointModal()" aria-label="关闭"><svg class="ic " aria-hidden="true"><use href="#i-x"/></svg></button></div>
     <div class="og-dialog-body" id="checkpoint_report_body"></div>
+    <div class="og-dialog-body" id="np_review" hidden></div>
     <div class="og-dialog-foot"><button type="button" class="og-btn" onclick="closeCheckpointModal()">稍后处理</button><button type="button" class="og-btn is-primary" onclick="acceptCheckpointWriteback()">采纳建议并回写下一卷大纲<svg class="ic " aria-hidden="true"><use href="#i-right"/></svg></button></div>
   </div>
 </div>
@@ -1286,6 +1301,7 @@
   <script src="/static/js/util.js"></script>
   <script src="/static/js/dialog.js"></script>
   <script src="/static/js/state.js"></script>
+  <script src="/static/js/novel_plan.js"></script>
   <script src="/static/js/original_studio.js"></script>
   <script src="/static/js/generator.js"></script>
   <script src="/static/js/library.js"></script>

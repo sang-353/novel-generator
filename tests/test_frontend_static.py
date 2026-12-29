@@ -60,6 +60,11 @@ def get_html_ids():
     return parser.ids, parser.duplicates
 
 
+def test_novel_plan_controls():
+    ids, _ = get_html_ids()
+    assert {"np_plan", "np_progress", "np_recovery", "np_clues", "np_review"} <= ids
+
+
 def test_html_no_duplicate_ids():
     """检查 HTML 中是否存在重复 id"""
     ids, duplicates = get_html_ids()
