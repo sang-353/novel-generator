@@ -318,6 +318,7 @@
     <h2>中短篇写作台</h2>
     <button class="ghost" id="sf_example">载入示例</button>
     <button class="secondary" id="sf_new">新建空稿</button>
+    <button class="secondary" id="sf_export">导出正文 TXT</button>
   </div>
   <div class="sf-grid">
     <aside class="sf-notes">
@@ -332,6 +333,8 @@
       <label for="sf_goal">目标字数（1 万至 10 万）</label>
       <input id="sf_goal" type="number" min="10000" max="100000" step="1" required>
       <button class="secondary" id="sf_split">按篇幅分章</button>
+      <button id="sf_plan">AI 拟全篇章纲</button>
+      <p class="hint">试写使用「设置」中的默认模型。示例、手写和导出可离线使用。</p>
     </aside>
     <article class="sf-paper">
       <div class="sf-tools">
@@ -348,8 +351,18 @@
       <textarea id="sf_beat" rows="2" maxlength="600" placeholder="本章要发生什么？"></textarea>
       <div class="sf-tools">
         <label for="sf_body" id="sf_count">正文</label>
+        <button id="sf_write">AI 试写 600 字</button>
       </div>
       <textarea id="sf_body" rows="13" placeholder="从最不对劲的那一刻写起。"></textarea>
+      <div id="sf_review" hidden>
+        <label for="sf_preview" id="sf_review_title"></label>
+        <textarea id="sf_preview" rows="7" readonly></textarea>
+        <div class="sf-tools">
+          <button id="sf_accept">采用</button>
+          <button class="ghost" id="sf_discard">放弃候选</button>
+        </div>
+      </div>
+      <p class="hint" id="sf_saved">当前浏览器保留一份草稿</p>
     </article>
   </div>
 </section>

@@ -64,7 +64,9 @@ def test_short_fiction_controls():
     ids, _ = get_html_ids()
     assert {"view-short", "sf_title", "sf_hook", "sf_conflict", "sf_end", "sf_goal",
             "sf_chapters", "sf_split", "sf_beat", "sf_body", "sf_total", "sf_meter",
-            "sf_next", "sf_count", "sf_new", "sf_example", "sf_status"} <= ids
+            "sf_next", "sf_count", "sf_new", "sf_example", "sf_status", "sf_plan", "sf_write",
+            "sf_review", "sf_review_title", "sf_preview", "sf_accept", "sf_discard",
+            "sf_saved", "sf_export"} <= ids
 
 
 def test_novel_plan_controls():

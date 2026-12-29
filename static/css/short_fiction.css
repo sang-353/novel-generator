@@ -16,7 +16,7 @@
 .sf-paper .sf-tools label { margin: 0; }
 .sf-paper select { flex: 1; min-width: 100px; width: auto; }
 .sf-paper #sf_status { font-size: 12px; color: var(--muted); margin-left: auto; }
-.sf-paper #sf_beat { background: var(--card-subtle); }
+.sf-paper #sf_beat { background: var(--card-subtle, var(--card)); }
 .sf-paper #sf_count { margin: 16px auto 10px 0; }
 .sf-paper #sf_body {
   display: block; padding: 0 8px; border: 0; border-radius: 0;
@@ -29,3 +29,9 @@
   .sf-studio .sf-tools button { padding: 8px 10px; }
   .sf-tools h2 { font-size: 21px; }
 }
+.sf-notes #sf_plan { width: 100%; margin-top: 10px; }
+.sf-paper #sf_review { border-left: 3px solid var(--accent); margin: 16px 0; padding-left: 14px; }
+.sf-paper #sf_review textarea { background: var(--card-subtle); margin-bottom: 10px; }
+.sf-paper #sf_saved { margin-top: 12px; }
+.sf-paper #sf_write { padding: 7px 12px; }
+.sf-studio .sf-tools h2 { white-space: nowrap; }
