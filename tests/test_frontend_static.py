@@ -60,6 +60,13 @@ def get_html_ids():
     return parser.ids, parser.duplicates
 
 
+def test_short_fiction_controls():
+    ids, _ = get_html_ids()
+    assert {"view-short", "sf_title", "sf_hook", "sf_conflict", "sf_end", "sf_goal",
+            "sf_chapters", "sf_split", "sf_beat", "sf_body", "sf_total", "sf_meter",
+            "sf_next", "sf_count", "sf_new", "sf_example", "sf_status"} <= ids
+
+
 def test_novel_plan_controls():
     ids, _ = get_html_ids()
     assert {"np_plan", "np_progress", "np_recovery", "np_clues", "np_review"} <= ids

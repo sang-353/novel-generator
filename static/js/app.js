@@ -1,5 +1,5 @@
 // ==================== 视图切换（hash 深链：URL 反映当前标签页） ====================
-const VIEW_NAMES = ['original', 'continuation', 'library', 'settings'];
+const VIEW_NAMES = ['original', 'short', 'continuation', 'library', 'settings'];
 function switchView(name) {
   // 离开阅读器时收掉沉浸态与面板，并恢复页面标题
   if (name !== 'read') {

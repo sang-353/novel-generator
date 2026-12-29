@@ -9,6 +9,7 @@
 <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon.png">  <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" href="/static/css/original_studio.css">
   <link rel="stylesheet" href="/static/css/novel_plan.css">
+  <link rel="stylesheet" href="/static/css/short_fiction.css">
 </head>
 <body>
 <a class="skip-link" href="#main">跳到主内容</a>
@@ -21,6 +22,7 @@
     <h1>NovelStudio</h1>
   </div>
   <button class="nav active" data-view="original">原创生成</button>
+  <button class="nav" data-view="short">中短篇</button>
   <button class="nav" data-view="continuation">续写 · 同人</button>
   <button class="nav" data-view="library">书架</button>
   <button class="nav" data-view="settings">设置</button>
@@ -310,6 +312,47 @@
       </aside>
     </div>
   </section>
+
+<section class="view sf-studio" id="view-short" aria-label="中短篇创作">
+  <div class="sf-tools">
+    <h2>中短篇写作台</h2>
+    <button class="ghost" id="sf_example">载入示例</button>
+    <button class="secondary" id="sf_new">新建空稿</button>
+  </div>
+  <div class="sf-grid">
+    <aside class="sf-notes">
+      <label for="sf_title">篇名</label>
+      <input type="text" id="sf_title" maxlength="80" placeholder="给故事起个名字">
+      <label for="sf_hook">开场钩子</label>
+      <textarea id="sf_hook" rows="3" maxlength="600" placeholder="第一句话里，哪件事不合常理？"></textarea>
+      <label for="sf_conflict">核心冲突</label>
+      <textarea id="sf_conflict" rows="3" maxlength="600" placeholder="主角想要什么？必须付出什么？"></textarea>
+      <label for="sf_end">结局与回扣</label>
+      <textarea id="sf_end" rows="3" maxlength="600" placeholder="最后一个细节，如何改写开场？"></textarea>
+      <label for="sf_goal">目标字数（1 万至 10 万）</label>
+      <input id="sf_goal" type="number" min="10000" max="100000" step="1" required>
+      <button class="secondary" id="sf_split">按篇幅分章</button>
+    </aside>
+    <article class="sf-paper">
+      <div class="sf-tools">
+        <strong id="sf_total"></strong>
+        <span id="sf_status" role="status"></span>
+      </div>
+      <progress id="sf_meter" aria-label="全篇进度"></progress>
+      <div class="sf-tools">
+        <label for="sf_chapters">章节目录</label>
+        <select id="sf_chapters"></select>
+        <button class="ghost" id="sf_next">下一章</button>
+      </div>
+      <label for="sf_beat">本章情节</label>
+      <textarea id="sf_beat" rows="2" maxlength="600" placeholder="本章要发生什么？"></textarea>
+      <div class="sf-tools">
+        <label for="sf_body" id="sf_count">正文</label>
+      </div>
+      <textarea id="sf_body" rows="13" placeholder="从最不对劲的那一刻写起。"></textarea>
+    </article>
+  </div>
+</section>
 
 <!-- ================= 续写 / 同人 ================= -->
 <section class="view" id="view-continuation">
@@ -1303,6 +1346,7 @@
   <script src="/static/js/state.js"></script>
   <script src="/static/js/novel_plan.js"></script>
   <script src="/static/js/original_studio.js"></script>
+  <script src="/static/js/short_fiction.js"></script>
   <script src="/static/js/generator.js"></script>
   <script src="/static/js/library.js"></script>
   <script src="/static/js/reader.js"></script>
