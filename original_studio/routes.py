@@ -9,6 +9,7 @@ from flask import Blueprint, Response, jsonify, request
 from app import book_busy, lock_novel
 from .story_plan import load_plan, save_plan
 from .plan_routes import plan_action, plan_status
+from .short_fiction import short_fiction
 
 from app import validate_volume_name, _request_int, _guard_private_novel, get_provider, sanitize_filename, safe_novel_path, read_meta_only, _request_token, privacy_token_valid
 from original_studio.engine import (
@@ -39,6 +40,7 @@ from original_studio.models import (
 original_studio_bp = Blueprint("original_studio", __name__, url_prefix="/api/novel/original")
 original_studio_bp.add_url_rule("/plan", view_func=plan_status, methods=["GET"])
 original_studio_bp.add_url_rule("/plan", view_func=plan_action, methods=["POST"])
+original_studio_bp.add_url_rule("/short", view_func=short_fiction, methods=["POST"])
 
 
 # =========================================================================
