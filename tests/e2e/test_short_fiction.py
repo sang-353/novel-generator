@@ -108,6 +108,7 @@ def test_short_fiction_mobile_flow(page, live_server):
     page.goto(live_server + "/#short")
     page.once("dialog", lambda dialog: dialog.accept())
     page.click("#sf_new")
+    expect(page.locator("#sf_beat")).to_have_value("")
     page.fill("#sf_goal", "12001")
     page.click("#sf_split")
     expect(page.locator("#sf_chapters option")).to_have_count(5)

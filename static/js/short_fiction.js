@@ -64,7 +64,11 @@
     for (const field of fields) $('sf_' + field).value = draft[field] ?? '';
     goal = draft.goal;
     chapters = outline(Math.ceil(goal / 3000));
-    draft.chapters?.forEach((chapter, i) => Object.assign(chapters[i], chapter));
+    if (draft.chapters) {
+      draft.chapters.forEach((chapter, i) => Object.assign(chapters[i], chapter));
+    } else {
+      for (const chapter of chapters) chapter.beat = '';
+    }
     render(0);
     $('sf_status').textContent = draft === example ? '示例稿，可直接改写' : '';
   }
